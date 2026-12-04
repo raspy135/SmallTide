@@ -317,7 +317,7 @@ impl CudaRuntime {
         for idx in 0..n {
             let mut dev: CuDevice = 0;
             check_cu(unsafe { (self.cu_device_get)(&mut dev, idx) }, "cuDeviceGet")?;
-            let mut name_buf = [0i8; 256];
+            let mut name_buf = [0 as c_char; 256];
             check_cu(
                 unsafe { (self.cu_device_get_name)(name_buf.as_mut_ptr(), name_buf.len() as c_int, dev) },
                 "cuDeviceGetName",
@@ -373,6 +373,6 @@ mod tests {
     #[test]
     fn cubin_table_has_blackwell_entry() {
         assert!(!EMBEDDED_CUBINS.is_empty());
-        assert_eq!(EMBEDDED_CUBINS[0].0, "sm_120");
+        assert!(EMBEDDED_CUBINS.iter().any(|&(name, _)| name == "sm_120"));
     }
 }

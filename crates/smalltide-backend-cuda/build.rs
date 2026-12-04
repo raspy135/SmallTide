@@ -5,11 +5,12 @@ use std::process::Command;
 
 /// Default CUDA targets:
 ///   - `sm_120`: Blackwell (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090 / RTX PRO Blackwell)
+///   - `sm_121`: Blackwell GB10 (DGX Spark / GB10 Grace Blackwell Superchip; needs CUDA 12.9+)
 ///   - `sm_89`:  Ada Lovelace (RTX 4060 Ti 16 GB / 4070 Ti SUPER / 4080 / 4080 SUPER / 4090)
 ///   - `sm_86`:  Ampere consumer/workstation (RTX 3090 / 3090 Ti / RTX A4000 / A5000)
 ///   - `sm_80`:  Ampere datacenter (A100)
 /// Override with `SMALLTIDE_CUDA_ARCH=sm_120` for faster single-arch local rebuilds.
-const DEFAULT_ARCHS: &str = "sm_120,sm_89,sm_86,sm_80";
+const DEFAULT_ARCHS: &str = "sm_120,sm_121,sm_89,sm_86,sm_80";
 
 const KERNEL_FILES: &[&str] = &[
     "kernels/cuda_compat.cuh",
@@ -141,6 +142,22 @@ fn find_msvc_cl_dir() -> Option<PathBuf> {
     None
 }
 
+/// `sm_*` targets this `nvcc` can emit, from `nvcc --list-gpu-code`.
+/// Empty when the query fails, which the caller treats as "compile everything and let nvcc complain".
+fn nvcc_supported_archs(nvcc: &Path) -> Vec<String> {
+    let Ok(out) = Command::new(nvcc).arg("--list-gpu-code").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter(|s| s.starts_with("sm_"))
+        .map(str::to_string)
+        .collect()
+}
+
 fn main() {
     for f in KERNEL_FILES {
         println!("cargo:rerun-if-changed={f}");
@@ -191,8 +208,21 @@ fn main() {
     #[cfg(windows)]
     let cl_dir = find_msvc_cl_dir();
 
+    let supported = nvcc_supported_archs(&nvcc);
+
     for arch in &archs {
         let cubin_out = out_dir.join(format!("smalltide_{arch}.cubin"));
+        // Older toolkits (e.g. CUDA 12.8, which predates GB10's sm_121) cannot emit every default
+        // arch. Emit an empty placeholder instead of failing the build; `select_cubin_for_arch`
+        // skips empty images, so the other archs still work.
+        if !supported.is_empty() && !supported.iter().any(|s| s == arch) {
+            println!(
+                "cargo:warning={} does not support -arch={arch}; skipping that cubin (upgrade the CUDA Toolkit to target it)",
+                nvcc.display()
+            );
+            std::fs::write(&cubin_out, []).expect("write empty cubin placeholder");
+            continue;
+        }
         let mut cmd = Command::new(&nvcc);
         #[cfg(windows)]
         if let Some(ref ccbin) = cl_dir {
@@ -200,8 +230,9 @@ fn main() {
             // CUDA 13.x + latest MSVC 19.44 occasionally needs -allow-unsupported-compiler.
             cmd.arg("-allow-unsupported-compiler");
         }
-        let nvcc_arch = if arch == "sm_120" {
-            "sm_120a".to_string()
+        // Blackwell consumer/GB10 need the arch-specific `a` variant for FP8/NVFP4 MMA instructions.
+        let nvcc_arch = if arch == "sm_120" || arch == "sm_121" {
+            format!("{arch}a")
         } else {
             arch.clone()
         };
