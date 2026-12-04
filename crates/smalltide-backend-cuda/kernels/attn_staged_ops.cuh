@@ -459,7 +459,10 @@ __device__ __forceinline__ void attn_staged_impl(
 // `rel_r`: the rows' bias coefficients [row][head][16] (null: no bias); `rel16`: rel_proj as f16,
 // [rel_extent][16]; `kvt`: the pass's key tiles (smalltide_kv_tiles_frag).
 // Grid (n_kv_heads, ceil(rows * gqa / (16 * AS_WARPS))), block AS_THREADS.
-extern "C" __global__ void smalltide_attn_prefill_staged(
+// `__launch_bounds__` is required, not an optimization hint: the host launches AS_THREADS (512)
+// threads, so without it nvcc budgets registers for a smaller block (144/thread on sm_120/sm_121)
+// and 512 * 144 overruns the 64K registers a block gets, failing the launch with CUresult=701.
+extern "C" __global__ __launch_bounds__(AS_THREADS) void smalltide_attn_prefill_staged(
     float* __restrict__ out, const float* __restrict__ q, const uint8_t* __restrict__ k_cache,
     const float* __restrict__ k_scales, const uint8_t* __restrict__ v_cache, const float* __restrict__ v_scales,
     const float* __restrict__ rel_r, const float* __restrict__ sinks, uint32_t n_q_heads, uint32_t n_kv_heads,
@@ -471,7 +474,7 @@ extern "C" __global__ void smalltide_attn_prefill_staged(
 }
 
 // The same without pre-decoded tiles (`kvt` unused).
-extern "C" __global__ void smalltide_attn_prefill_staged_nv(
+extern "C" __global__ __launch_bounds__(AS_THREADS) void smalltide_attn_prefill_staged_nv(
     float* __restrict__ out, const float* __restrict__ q, const uint8_t* __restrict__ k_cache,
     const float* __restrict__ k_scales, const uint8_t* __restrict__ v_cache, const float* __restrict__ v_scales,
     const float* __restrict__ rel_r, const float* __restrict__ sinks, uint32_t n_q_heads, uint32_t n_kv_heads,
