@@ -21,13 +21,15 @@
     .\smalltide.ps1 run -p "Explain speculative decoding in 3 bullet points." -n 256
     .\smalltide.ps1 bench --workload code --runs 2
 #>
-param(
-    [Parameter(Position = 0)]
-    [string]$Command = "help",
-
-    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
-    [string[]]$Rest = @()
-)
+# No param() block on purpose: an advanced script's parameter binder tries to
+# match forwarded flags such as bench.py's --out against the implicit common
+# parameters (-OutVariable/-OutBuffer) and fails with AmbiguousParameter
+# before ValueFromRemainingArguments ever sees them. Plain $args (like
+# smalltide.sh's "$@") forwards every token verbatim to the subcommand.
+$Command = "help"
+if ($args.Count -ge 1) { $Command = [string]$args[0] }
+[string[]]$Rest = @()
+if ($args.Count -ge 2) { $Rest = @($args[1..($args.Count - 1)]) }
 
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
