@@ -231,6 +231,8 @@ try {
             $skipDFlash2 = $false
             $customRepo = ""
             $hfToken = ""
+            $customModelDir = ""
+            $customDflash2Dir = ""
             for ($i = 0; $i -lt $Rest.Count; $i++) {
                 switch ($Rest[$i].ToLowerInvariant()) {
                     "--serve"        { $serveAfter = $true }
@@ -246,6 +248,10 @@ try {
                     "--hf-token"     { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                     "-hftoken"       { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
                     "-hf-token"      { if ($i + 1 -lt $Rest.Count) { $i++; $hfToken = $Rest[$i] } }
+                    "--model-dir"    { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
+                    "-model-dir"     { if ($i + 1 -lt $Rest.Count) { $i++; $customModelDir = $Rest[$i] } }
+                    "--dflash2-dir"  { if ($i + 1 -lt $Rest.Count) { $i++; $customDflash2Dir = $Rest[$i] } }
+                    "-dflash2-dir"   { if ($i + 1 -lt $Rest.Count) { $i++; $customDflash2Dir = $Rest[$i] } }
                 }
             }
 
@@ -256,6 +262,8 @@ try {
             if ($forceProfile) { $apArgs += "--force" }
             if ($useStock)     { $apArgs += "--stock" }
             if ($skipDFlash2)  { $apArgs += "--skip-dflash2" }
+            if ($customModelDir -ne "")    { $apArgs += @("--model-dir", $customModelDir) }
+            if ($customDflash2Dir -ne "")  { $apArgs += @("--dflash2-dir", $customDflash2Dir) }
             & $exe @apArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU probe / auto-profile failed. SmallTide needs an NVIDIA CUDA GPU (RTX 30/40/50 or RTX PRO, 16 GB+, standard GeForce driver) or an AMD Radeon RDNA 4 card (RX 9070 / RX 9060 16 GB, Adrenalin 26.10.44+)."
