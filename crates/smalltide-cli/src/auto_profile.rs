@@ -125,6 +125,79 @@ pub fn query_system_ram() -> (u64, u64) {
     }
 }
 
+/// True when the probe sees a display attached to the GPU: usable VRAM sits
+/// well below total (desktop framebuffer + DXGI budget reserve, ~2 GiB on a
+/// 16 GB WDDM card) even before the engine allocates anything. A headless
+/// card reports usable within the ~2% KMD reserve of total. Classifying by
+/// usable size alone mislabels monitor machines with a light desktop as
+/// headless (13.96 / 15.92 GiB usable/total measured on an RX 9060 XT).
+pub fn monitor_attached(hw: &HardwareSpec) -> bool {
+    hw.total_vram_bytes.saturating_sub(hw.usable_vram_bytes) > (1.2 * GIB) as u64
+}
+
+/// PLE n-gram RAM cache sizing: the full table is ~19 GiB of 128 B rows, so
+/// on RAM-rich hosts cache as much as fits next to the expert RAM tier
+/// (8 GiB further reserve for OS/desktop). Small hosts keep the old floor.
+fn ple_ram_mb_scaled(avail_ram_gib: f64, expert_ram_mb: usize, floor_mb: usize) -> usize {
+    if avail_ram_gib < 16.0 {
+        return 64;
+    }
+    let budget = avail_ram_gib * 1024.0 - expert_ram_mb as f64 - 8192.0;
+    if budget <= floor_mb as f64 {
+        return floor_mb;
+    }
+    ((budget as usize) / 512 * 512).clamp(floor_mb, 20_000)
+}
+
+/// Pressure-budget ceiling for the expert pool: projected process usage
+/// (expert pool + fixed dense/drafter/KV/lane/scratch allocations + ~1 GiB
+/// headroom), rounded down to 256 MiB steps and kept at least 512 MiB below
+/// the probed usable VRAM. Engages the half-aware yield before WDDM starts
+/// spilling process pages to system RAM on monitor-attached cards.
+fn pressure_budget_mb(usable_bytes: u64, expert_vram_mb: usize, fixed_mb: usize) -> usize {
+    let usable_mb = (usable_bytes / 1024 / 1024) as usize;
+    let rounded = (expert_vram_mb + fixed_mb + 1024) / 256 * 256;
+    rounded.min(usable_mb.saturating_sub(512)).max(1024)
+}
+
+/// Resolves Qwen4 model/drafter directories: explicit `--model-dir` /
+/// `--dflash2-dir` win, then pre-set `SMALLTIDE_MODEL_DIR` /
+/// `SMALLTIDE_DFLASH2_DIR` environment variables, then the repo-relative
+/// defaults. The drafter defaults to a sibling of the model dir so models
+/// living outside the repo (e.g. on a second SSD) keep their drafter next
+/// to them instead of silently falling back to the built-in MTP drafter.
+fn resolve_qwen4_dirs(
+    model_arg: Option<String>,
+    env_model: Option<String>,
+    dflash_arg: Option<String>,
+    env_dflash: Option<String>,
+    stock: bool,
+) -> (String, String) {
+    // The process env may already carry the *other* engine's .env values
+    // (main loads ./.env unconditionally at startup), so only trust env
+    // overrides that actually look like Qwen4 paths; explicit CLI args win
+    // unfiltered.
+    let env_model = env_model.filter(|s| s.to_ascii_lowercase().contains("qwen"));
+    let env_dflash = env_dflash.filter(|s| s.to_ascii_lowercase().contains("qwen"));
+    let model_dir = model_arg.or(env_model).unwrap_or_else(|| {
+        if stock {
+            "models/Qwen4-35B-A3B-NVFP4".to_string()
+        } else {
+            "models/Qwen4-35B-A3B-Unbound-NVFP4".to_string()
+        }
+    });
+    let dflash2_dir = dflash_arg.or(env_dflash).unwrap_or_else(|| {
+        match Path::new(&model_dir).parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent
+                .join("Qwen4-35B-A3B-Dflash2")
+                .to_string_lossy()
+                .into_owned(),
+            _ => "models/Qwen4-35B-A3B-Dflash2".to_string(),
+        }
+    });
+    (model_dir, dflash2_dir)
+}
+
 /// Detects NVIDIA GB10 / DGX Spark unified-memory systems (`sm_121`, 128 GB LPDDR5X).
 pub fn is_dgx_spark(hw: &HardwareSpec) -> bool {
     if hw.backend != BackendKind::Cuda {
@@ -458,6 +531,8 @@ pub struct Qwen4Profile {
     pub expert_vram_mb: usize,
     pub expert_ram_mb: usize,
     pub ple_ram_mb: usize,
+    /// `SMALLTIDE_VRAM_PRESSURE_BUDGET_MB` override (0 = omit, OS budget only).
+    pub pressure_budget_mb: usize,
 }
 
 /// Pure profile planner: maps detected GPU/VRAM/RAM to the best Qwen4-35B-A3B-NVFP4 settings.
@@ -471,6 +546,7 @@ pub fn plan_qwen4_profile(
     let avail_ram_gib = hw.avail_ram_bytes as f64 / GIB;
     let is_cuda = hw.backend == BackendKind::Cuda;
     let drafter = if skip_dflash2 { "mtp" } else { "auto" };
+    let monitor = monitor_attached(hw);
 
     if is_dgx_spark(hw) {
         Qwen4Profile {
@@ -494,6 +570,7 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             ple_ram_mb: 1024,
+            pressure_budget_mb: 0,
         }
     } else if usable_gib >= 40.0 {
         let max_seq = if usable_gib >= 56.0 { 1_048_576 } else { 524_288 };
@@ -525,6 +602,7 @@ pub fn plan_qwen4_profile(
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             ple_ram_mb: 1024,
+            pressure_budget_mb: 0,
         }
     } else if usable_gib >= 25.0 {
         let ram_mb = safe_ram_gb(avail_ram_gib, 4.0, 2, 4) * 1024;
@@ -549,7 +627,8 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb: 0,
             expert_ram_mb: ram_mb,
-            ple_ram_mb: 512,
+            ple_ram_mb: ple_ram_mb_scaled(avail_ram_gib, ram_mb, 512),
+            pressure_budget_mb: 0,
         }
     } else if usable_gib >= 19.0 {
         // When 100% of experts fit in VRAM (`overflow == 0`), Tier-1 RAM allocates 0 bytes.
@@ -582,9 +661,10 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb: 0,
             expert_ram_mb: ram_mb,
-            ple_ram_mb: 256,
+            ple_ram_mb: ple_ram_mb_scaled(avail_ram_gib, ram_mb, 256),
+            pressure_budget_mb: 0,
         }
-    } else if usable_gib >= 13.8 {
+    } else if usable_gib >= 13.8 && !monitor {
         // 16 GB headless: ~14.0 GiB real VRAM with elastic 32K->256K QSA KV + 10400 MB expert pool (~60% VRAM!).
         // On 32 GB+ DRAM hosts (avail >= 22 GiB), allocate 18 GiB Tier-1 RAM budget so all 16.91 GiB of NVFP4
         // experts stay RAM-backed for In-Place Per-Layer LRU (0 D2H eviction, >95% VRAM hit rate!).
@@ -618,13 +698,19 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb: 10_400,
             expert_ram_mb,
-            ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
+            ple_ram_mb: ple_ram_mb_scaled(avail_ram_gib, expert_ram_mb, 512),
+            pressure_budget_mb: pressure_budget_mb(hw.usable_vram_bytes, 10_400, 3584),
         }
     } else if usable_gib >= 12.0 && hw.total_vram_bytes > (13.0 * GIB) as u64 {
         // 16 GB monitor-attached: ~12.9 GiB real VRAM with elastic 32K->256K QSA KV (1 lane) + 9400 MB expert pool.
         // On 32 GB+ DRAM hosts (avail >= 22 GiB), allocate 18 GiB Tier-1 RAM budget for In-Place Per-Layer LRU!
-        let est_pool_mb = ((usable_gib - 3.9).max(7.5) * 1024.0) as usize;
-        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 9_400);
+        // Fixed costs (FP8 dense/lm_head + DFlash2 + KV start + 1 lane + scratch
+        // ~3.3 GiB) plus ~1.1 GiB misc/headroom: cap total process usage at
+        // ~12 GiB to stay below the measured WDDM spill cliff (resident
+        // bandwidth collapses once allocations pass ~12.5 GiB on RDNA4) and
+        // to avoid startup pressure yields on monitor-attached cards.
+        let est_pool_mb = ((usable_gib - 4.4).max(7.5) * 1024.0) as usize;
+        let expert_vram_mb = (est_pool_mb / 100 * 100).clamp(7_600, 8_700);
         let expert_ram_mb = if avail_ram_gib >= 22.0 {
             18_432
         } else {
@@ -655,7 +741,8 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb,
             expert_ram_mb,
-            ple_ram_mb: if avail_ram_gib >= 16.0 { 512 } else { 64 },
+            ple_ram_mb: ple_ram_mb_scaled(avail_ram_gib, expert_ram_mb, 512),
+            pressure_budget_mb: pressure_budget_mb(hw.usable_vram_bytes, expert_vram_mb, 3379),
         }
     } else {
         // 12 GB GPU class (RTX 3060 12GB / 4070 / 4070 Ti / 5070 / RX 6700 XT, ~10-11.5 GiB usable VRAM):
@@ -693,7 +780,8 @@ pub fn plan_qwen4_profile(
             lm_head_prec: "fp8",
             expert_vram_mb,
             expert_ram_mb,
-            ple_ram_mb: if avail_ram_gib >= 16.0 { 256 } else { 64 },
+            ple_ram_mb: ple_ram_mb_scaled(avail_ram_gib, expert_ram_mb, 256),
+            pressure_budget_mb: pressure_budget_mb(hw.usable_vram_bytes, expert_vram_mb, 3379),
         }
     }
 }
@@ -741,6 +829,10 @@ pub fn render_qwen4_dotenv(hw: &HardwareSpec, p: &Qwen4Profile) -> String {
     let _ = writeln!(s, "SMALLTIDE_QWEN4_DENSE={}", p.dense_prec);
     let _ = writeln!(s, "SMALLTIDE_QWEN4_LM_HEAD={}", p.lm_head_prec);
     let _ = writeln!(s, "SMALLTIDE_EXPERT_VRAM_MB={}", p.expert_vram_mb);
+    if p.pressure_budget_mb > 0 {
+        let _ = writeln!(s, "# Yield expert slots before WDDM spills this process into system RAM (desktop VRAM growth etc.).");
+        let _ = writeln!(s, "SMALLTIDE_VRAM_PRESSURE_BUDGET_MB={}", p.pressure_budget_mb);
+    }
     let _ = writeln!(s, "SMALLTIDE_EXPERT_RAM_MB={}", p.expert_ram_mb);
     let _ = writeln!(s, "SMALLTIDE_PLE_RAM_MB={}", p.ple_ram_mb);
     if is_dgx_spark(hw) {
@@ -818,7 +910,7 @@ pub fn run_auto_profile(args: &[String]) {
                 dflash2_dir = Some(d.clone());
             }
             "--help" | "-h" => {
-                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>]");
+                println!("Usage: smalltide-cli auto-profile [--qwen4 | --engine inkling2|qwen4] [--out <path>] [--force] [--dry-run] [--stock] [--skip-dflash2] [--model-dir <dir>] [--dflash2-dir <dir>]");
                 println!("Probes the GPU, remaining resident VRAM, and available host RAM, then generates an optimal .env for Inkling-2-Mini or Qwen4-35B-A3B-NVFP4.");
                 return;
             }
@@ -857,15 +949,17 @@ pub fn run_auto_profile(args: &[String]) {
     }
 
     let (backend_str, tier_label, content) = if qwen4 {
-        let resolved_model_dir = model_dir.unwrap_or_else(|| {
-            if stock {
-                "models/Qwen4-35B-A3B-NVFP4".to_string()
-            } else {
-                "models/Qwen4-35B-A3B-Unbound-NVFP4".to_string()
-            }
-        });
-        let resolved_dflash2_dir =
-            dflash2_dir.unwrap_or_else(|| "models/Qwen4-35B-A3B-Dflash2".to_string());
+        let (resolved_model_dir, resolved_dflash2_dir) = resolve_qwen4_dirs(
+            model_dir,
+            std::env::var("SMALLTIDE_MODEL_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            dflash2_dir,
+            std::env::var("SMALLTIDE_DFLASH2_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            stock,
+        );
         let profile = plan_qwen4_profile(&hw, resolved_model_dir, resolved_dflash2_dir, skip_dflash2);
         let content = render_qwen4_dotenv(&hw, &profile);
         (profile.backend.as_str(), profile.tier_label, content)
@@ -990,7 +1084,7 @@ mod tests {
                 backend: BackendKind::Cuda,
                 gpu_name: "RTX 5080".into(),
                 total_vram_bytes: gb(16.0),
-                usable_vram_bytes: gb(14.5),
+                usable_vram_bytes: gb(15.2),
                 total_ram_bytes: gb(32.0),
                 avail_ram_bytes: gb(22.0),
             },
@@ -1053,7 +1147,7 @@ mod tests {
                 backend: BackendKind::Cuda,
                 gpu_name: "RTX 5080".into(),
                 total_vram_bytes: gb(16.0),
-                usable_vram_bytes: gb(14.5),
+                usable_vram_bytes: gb(15.2),
                 total_ram_bytes: gb(32.0),
                 avail_ram_bytes: gb(20.0),
             },
@@ -1084,7 +1178,7 @@ mod tests {
         assert_eq!(p16m.max_seq, 262_144);
         assert_eq!(p16m.kv_initial_tokens, 32_768);
         assert_eq!(p16m.lanes, 1);
-        assert!(p16m.expert_vram_mb <= 9_400 && p16m.expert_vram_mb >= 7_600);
+        assert!(p16m.expert_vram_mb <= 8_700 && p16m.expert_vram_mb >= 7_600);
         assert_eq!(p16m.expert_ram_mb, 5_120);
         assert_eq!(p16m.drafter, "mtp");
 
@@ -1094,7 +1188,7 @@ mod tests {
                 backend: BackendKind::Hip,
                 gpu_name: "AMD Radeon RX 9070 XT".into(),
                 total_vram_bytes: gb(16.0),
-                usable_vram_bytes: gb(14.5),
+                usable_vram_bytes: gb(15.2),
                 total_ram_bytes: gb(32.0),
                 avail_ram_bytes: gb(24.0),
             },
@@ -1223,5 +1317,73 @@ mod tests {
         assert_eq!(p_24g.expert_vram_mb, 0);
         assert_eq!(p_24g.expert_ram_mb, 18_432);
         assert_eq!(p_24g.max_seq, 1_048_576);
+    }
+
+    #[test]
+    fn qwen4_monitor_attached_16gb_uses_monitor_sizing() {
+        // RX 9060 XT measured probe on a monitor-attached machine: 15.92 GiB
+        // total, 13.96 GiB usable (desktop on the same GPU), 51.3 GiB RAM free.
+        // Usable-only classification used to call this "headless" (10400 MB pool).
+        let hw = HardwareSpec {
+            backend: BackendKind::Hip,
+            gpu_name: "AMD Radeon RX 9060 XT".into(),
+            total_vram_bytes: gb(15.92),
+            usable_vram_bytes: gb(13.96),
+            total_ram_bytes: gb(63.9),
+            avail_ram_bytes: gb(51.3),
+        };
+        assert!(monitor_attached(&hw));
+        let p = plan_qwen4_profile(
+            &hw,
+            r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Unbound-NVFP4".to_string(),
+            r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Dflash2".to_string(),
+            false,
+        );
+        assert!(p.tier_label.contains("monitor-attached"), "tier: {}", p.tier_label);
+        assert_eq!(p.lanes, 1);
+        assert!(p.expert_vram_mb <= 8_700, "expert_vram_mb={}", p.expert_vram_mb);
+        assert_eq!(p.expert_ram_mb, 18_432);
+        assert_eq!(p.ple_ram_mb, 20_000);
+        assert!(p.pressure_budget_mb > 0);
+        let env = render_qwen4_dotenv(&hw, &p);
+        assert!(env.contains("SMALLTIDE_VRAM_PRESSURE_BUDGET_MB="));
+        assert!(env.contains("SMALLTIDE_MODEL_DIR=D:\\strata-models"));
+    }
+
+    #[test]
+    fn qwen4_dirs_follow_custom_model_location() {
+        let (model, df) = resolve_qwen4_dirs(
+            None,
+            Some(r"D:\strata-models\smalltide-models\Qwen4-35B-A3B-Unbound-NVFP4".to_string()),
+            None,
+            None,
+            false,
+        );
+        assert!(model.starts_with(r"D:\strata-models"));
+        assert!(df.starts_with(r"D:\strata-models\smalltide-models"));
+        assert!(df.ends_with("Qwen4-35B-A3B-Dflash2"));
+
+        // The other engine's .env (loaded into the process env by main) must
+        // not leak its model dir into a Qwen4 profile.
+        let (model2, df2) = resolve_qwen4_dirs(
+            None,
+            Some("models/Inkling-2-Mini-Unbound-noloop".to_string()),
+            None,
+            Some("models/Inkling-2-Mini-DFlash2".to_string()),
+            false,
+        );
+        assert_eq!(model2, "models/Qwen4-35B-A3B-Unbound-NVFP4");
+        assert!(df2.starts_with("models"));
+        assert!(df2.ends_with("Qwen4-35B-A3B-Dflash2"));
+
+        let (model3, df3) = resolve_qwen4_dirs(
+            Some("E:/models/Qwen4-35B-A3B-NVFP4".to_string()),
+            Some("D:/ignored".to_string()),
+            None,
+            Some("F:/qwen4-dflash2".to_string()),
+            true,
+        );
+        assert_eq!(model3, "E:/models/Qwen4-35B-A3B-NVFP4");
+        assert!(df3.ends_with("qwen4-dflash2"));
     }
 }
