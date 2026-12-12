@@ -55,11 +55,16 @@ function Read-DotEnvValue {
 
 function Resolve-SmallTideExe {
     # 1. Pre-built release layout: smalltide-cli.exe right next to smalltide.ps1
+    # 2. Source checkout release build under target\release. When both exist
+    #    (source checkout after `build`), the newer binary wins, so a fresh
+    #    build is never shadowed by a stale copied root binary.
     $prebuilt = Join-Path $Root "smalltide-cli.exe"
-    if (Test-Path $prebuilt) { return $prebuilt }
-
-    # 2. Source checkout release build
     $cargoRelease = Join-Path $Root "target\release\smalltide-cli.exe"
+    if ((Test-Path $prebuilt) -and (Test-Path $cargoRelease)) {
+        if ((Get-Item $cargoRelease).LastWriteTime -gt (Get-Item $prebuilt).LastWriteTime) { return $cargoRelease }
+        return $prebuilt
+    }
+    if (Test-Path $prebuilt) { return $prebuilt }
     if (Test-Path $cargoRelease) { return $cargoRelease }
 
     # 3. Offer to build from source if Cargo.toml is present
