@@ -2650,7 +2650,7 @@ extern "C" __global__ void smalltide_nemochonk_router_topk10_f32(
 
 // Partition by unique expert across the whole decode batch. The merged table is
 // private to this layer, so a rescued slab never becomes a persistent cache hit.
-extern "C" __global__ void smalltide_nemochonk_plan_rescue(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_plan_rescue(
     uint32_t* merged, uint64_t* plan, const uint32_t* route,
     const uint32_t* resident, const uint64_t* host_slabs,
     uint32_t rows, uint32_t first_slot, uint32_t capacity, uint32_t percent
@@ -2911,7 +2911,7 @@ __device__ __forceinline__ const uint8_t* nc_resolve_slab(
 
 // 512-expert GPU grouper + z_in (f32 -> f16 in xscratch) in ONE launch for all `rows >= 1`.
 // Grid: (1 + extra_f16_blocks, 1, 1), Block: 512.
-extern "C" __global__ void smalltide_nemochonk_moe_group_512(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_moe_group_512(
     uint32_t* __restrict__ desc,
     const uint32_t* __restrict__ route,
     const uint32_t* __restrict__ slot_table,
@@ -3068,7 +3068,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512(
 // Fused `router_topk10` + `z_in -> x16` cast + `moe_group_512` in ONE 512-thread CTA (`rows <= 16`, `num_experts == 512`).
 // Eliminates 1 launch & global round-trip of `route` per MoE layer on decode/verify (`rows = 1..16`).
 // Grid: (1, 1, 1), Block: 512 (16 warps, warp `r` handles row `r`'s top-10 selection).
-extern "C" __global__ void smalltide_nemochonk_router_topk10_group_512_f32(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_router_topk10_group_512_f32(
     uint32_t* __restrict__ desc,
     uint32_t* __restrict__ route,
     __half* __restrict__ x16,
@@ -3849,7 +3849,7 @@ __device__ __forceinline__ void nc_moe_group_512_body(
     }
 }
 
-extern "C" __global__ void smalltide_nemochonk_moe_group_512_p32(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_moe_group_512_p32(
     uint32_t* __restrict__ desc,
     const uint32_t* __restrict__ route,
     const uint32_t* __restrict__ slot_table,
@@ -3865,7 +3865,7 @@ extern "C" __global__ void smalltide_nemochonk_moe_group_512_p32(
     nc_moe_group_512_body<32u>(desc, route, slot_table, x16, z_in, rows, hidden, top_k, pairs_off_u32, max_work, n_launch_work);
 }
 
-extern "C" __global__ void smalltide_nemochonk_moe_group_512_p64(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_moe_group_512_p64(
     uint32_t* __restrict__ desc,
     const uint32_t* __restrict__ route,
     const uint32_t* __restrict__ slot_table,
@@ -5678,7 +5678,7 @@ __device__ __forceinline__ uint8_t nc_f32_to_e4m3_byte(float v) {
 
 // Fused `p64` grouping + `z_in (f32) -> MXFP8 (x8 + x_sc)` inside existing `xscratch` buffer (+0 B VRAM!).
 // Grid: `(1 + extra_blocks, 1, 1)`, Block: 512 (16 warps; each warp quantizes 32-elem MXFP8 blocks).
-extern "C" __global__ void smalltide_nemochonk_moe_group_512_p64_mxf8(
+extern "C" __global__ __launch_bounds__(512) void smalltide_nemochonk_moe_group_512_p64_mxf8(
     uint32_t* __restrict__ desc,
     const uint32_t* __restrict__ route,
     const uint32_t* __restrict__ slot_table,
