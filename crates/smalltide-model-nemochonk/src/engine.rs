@@ -835,9 +835,14 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
                 .unwrap_or(18432);
             let free_bytes = self
                 .backend
-                .device_info()
-                .map(|d| d.free_vram_bytes)
-                .unwrap_or(0);
+                .resident_vram_info()
+                .map(|(used, cap)| cap.saturating_sub(used) as usize)
+                .unwrap_or_else(|| {
+                    self.backend
+                        .device_info()
+                        .map(|d| d.free_vram_bytes)
+                        .unwrap_or(0)
+                });
             let avail_bytes = free_bytes.saturating_sub(512usize << 20);
             let max_by_vram = avail_bytes / per_tok_bytes;
             let super_cap = max_super_env.min(max_by_vram).min(chunk.len());

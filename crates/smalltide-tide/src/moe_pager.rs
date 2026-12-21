@@ -32,6 +32,104 @@ pub const MISSING_SLOT: u32 = 0xFFFF_FFFF;
 /// First `slot_update_pinned` row used by `adaptive_global_rebalance_fast` (rows 0..3 are the
 /// forward pass's rescue staging rows).
 const ADAPT_ST_ROW0: usize = 3;
+/// Number of expert slabs allocated per Tier-1 RAM chunk (~408 MiB for NemoChonk MXFP4).
+const RAM_CHUNK_SLOTS: usize = 128;
+
+/// Chunked pageable Tier-1 RAM slab storage.
+///
+/// Stores slabs in independent exact-sized chunks (at most `RAM_CHUNK_SLOTS` slabs each)
+/// allocated via `try_reserve_exact`. Unlike a monolithic `Vec<u8>` grown with `Vec::resize`,
+/// expanding Tier-1 RAM when VRAM shrinks (Elastic KV growth or OS VRAM-pressure shrink)
+/// allocates only the delta slots — never doubling capacity (~2x, e.g. 41.8 GB -> 83.6 GB OOM
+/// abort on Windows HIP), never moving existing slab pointers held by `DoorbellCoordinator`,
+/// and spilling cleanly to Tier-2 NVMe if host RAM is exhausted.
+struct PageableRamPool {
+    slab_bytes: usize,
+    chunks: Vec<(Vec<u8>, usize)>,
+    total_slots: usize,
+}
+
+impl PageableRamPool {
+    fn new(slab_bytes: usize) -> Self {
+        Self {
+            slab_bytes,
+            chunks: Vec::new(),
+            total_slots: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total_slots == 0
+    }
+
+    #[inline]
+    fn total_slots(&self) -> usize {
+        self.total_slots
+    }
+
+    /// Appends up to `add_slots` slots in `chunk_slots`-sized chunks using `try_reserve_exact`.
+    /// Returns the number of slots actually allocated.
+    fn grow(&mut self, add_slots: usize, chunk_slots: usize, log_tag: &str) -> usize {
+        let chunk_slots = chunk_slots.max(1);
+        let mut added = 0usize;
+        let mut rem = add_slots;
+        while rem > 0 {
+            let take = rem.min(chunk_slots);
+            let Some(bytes) = take.checked_mul(self.slab_bytes) else {
+                break;
+            };
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(bytes).is_err() {
+                eprintln!(
+                    "[{log_tag}] Pageable RAM chunk alloc ({:.2} MiB, {take} slots) failed after +{added}/{add_slots} slots; spilling remaining experts to NVMe",
+                    bytes as f64 / (1024.0 * 1024.0),
+                );
+                break;
+            }
+            buf.resize(bytes, 0);
+            self.chunks.push((buf, take));
+            self.total_slots += take;
+            added += take;
+            rem -= take;
+        }
+        added
+    }
+
+    #[inline]
+    fn locate(&self, pi: usize) -> (usize, usize) {
+        let mut off = pi;
+        for (ci, &(_, cap)) in self.chunks.iter().enumerate() {
+            if off < cap {
+                return (ci, off);
+            }
+            off -= cap;
+        }
+        panic!(
+            "pageable RAM slot {pi} out of bounds (total_slots={})",
+            self.total_slots
+        );
+    }
+
+    #[inline]
+    fn slot_slice(&self, pi: usize) -> &[u8] {
+        let (ci, off) = self.locate(pi);
+        let start = off * self.slab_bytes;
+        &self.chunks[ci].0[start..start + self.slab_bytes]
+    }
+
+    #[inline]
+    fn slot_slice_mut(&mut self, pi: usize) -> &mut [u8] {
+        let (ci, off) = self.locate(pi);
+        let start = off * self.slab_bytes;
+        &mut self.chunks[ci].0[start..start + self.slab_bytes]
+    }
+
+    #[inline]
+    fn slot_ptr(&self, pi: usize) -> *const u8 {
+        self.slot_slice(pi).as_ptr()
+    }
+}
 
 /// How many Tier-1 RAM slots may be pinned. Windows HIP defaults to 0 (WDDM pinned-memory
 /// limits; `SMALLTIDE_RAM_PINNED_GB` up to 3 opts in); other backends pin all of `ram_cap`.
@@ -311,7 +409,7 @@ pub struct TideExpertPager<B: ComputeBackend> {
     vram_slot_owner: Vec<Option<(usize, usize)>>,
     ram_pinned_chunks: Vec<(PinnedBuf, usize)>,
     ram_pinned_cap: usize,
-    ram_pageable: Vec<u8>,
+    ram_pageable: PageableRamPool,
     _ram_cap: usize,
     ram_slot_owner: Vec<Option<(usize, usize)>>,
     /// Round-robin cursor for fast O(1) bounded-window LRU eviction in Tier-1 RAM when `nvme_cold > 0`.
@@ -546,7 +644,6 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             let _ = backend.free_pinned(p_tmp);
         }
 
-        const RAM_CHUNK_SLOTS: usize = 128;
         let overflow = total_experts.saturating_sub(vram_cap);
         let max_by_budget = (pager_cfg.ram_budget_mb * 1024 * 1024) / slab_bytes;
         let all_ram_backed = !all_resident && max_by_budget >= total_experts;
@@ -575,7 +672,11 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 Err(_) => break,
             }
         }
-        let mut ram_pageable = vec![0u8; ram_cap.saturating_sub(ram_pinned_cap) * slab_bytes];
+        let mut ram_pageable = PageableRamPool::new(slab_bytes);
+        let want_pageable = ram_cap.saturating_sub(ram_pinned_cap);
+        ram_pageable.grow(want_pageable, RAM_CHUNK_SLOTS, log_tag);
+        let ram_cap = ram_pinned_cap + ram_pageable.total_slots();
+        let all_ram_backed = all_ram_backed && ram_cap >= total_experts;
         let mut ram_slot_owner = vec![None; ram_cap];
 
         let dma_pinned_slots = 16usize.max(ring_cap.min(32));
@@ -760,7 +861,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         }
                     } else {
                         let pi = rslot - ram_pinned_cap;
-                        bulk_file.read_exact(&mut ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes])?;
+                        bulk_file.read_exact(ram_pageable.slot_slice_mut(pi))?;
                     }
                     cur_file_pos += slab_bytes as u64;
                     ram_slot_owner[rslot] = Some((layer, exp));
@@ -785,9 +886,8 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                             let pi = rslot - ram_pinned_cap;
                             unsafe {
                                 let dst = backend.pinned_as_mut_slice(dma_pinned)?;
-                                dst[bi * slab_bytes..(bi + 1) * slab_bytes].copy_from_slice(
-                                    &ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes],
-                                );
+                                dst[bi * slab_bytes..(bi + 1) * slab_bytes]
+                                    .copy_from_slice(ram_pageable.slot_slice(pi));
                             }
                             batch_slots.push((layer, exp, slot));
                             if batch_slots.len() == dma_pinned_slots {
@@ -877,7 +977,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         }
                     } else {
                         let pi = rslot - ram_pinned_cap;
-                        bulk_file.read_exact(&mut ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes])?;
+                        bulk_file.read_exact(ram_pageable.slot_slice_mut(pi))?;
                     }
                     cur_file_pos += slab_bytes as u64;
                     ram_slot_owner[rslot] = Some((layer, exp));
@@ -1156,7 +1256,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                             off -= cap;
                         }
                         let pi = rslot - ram_pinned_cap;
-                        Ok(unsafe { ram_pageable.as_ptr().add(pi * slab_bytes) as usize })
+                        Ok(ram_pageable.slot_ptr(pi) as usize)
                     };
                     let mut slab_ptrs = vec![0usize; total_experts];
                     for l in 0..num_layers {
@@ -1712,7 +1812,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             Ok(unsafe { sl.as_ptr().add(si * self.slab_bytes) })
         } else {
             let pi = rslot - self.ram_pinned_cap;
-            Ok(unsafe { self.ram_pageable.as_ptr().add(pi * self.slab_bytes) })
+            Ok(self.ram_pageable.slot_ptr(pi))
         }
     }
 
@@ -2504,7 +2604,8 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             }
         } else {
             let pi = rslot - self.ram_pinned_cap;
-            self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes]
+            self.ram_pageable
+                .slot_slice_mut(pi)
                 .copy_from_slice(&src[..self.slab_bytes]);
         }
         Ok(())
@@ -2533,7 +2634,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             }
             *dma_used += 1;
             let pi = rslot - self.ram_pinned_cap;
-            let src = &self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes];
+            let src = self.ram_pageable.slot_slice(pi);
             unsafe {
                 let dst = self.backend.pinned_as_mut_slice(self.dma_pinned)?;
                 dst[p_idx * self.slab_bytes..(p_idx + 1) * self.slab_bytes].copy_from_slice(src);
@@ -4404,9 +4505,7 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                         }
                     } else {
                         let pi = rslot - self.ram_pinned_cap;
-                        bulk_file.read_exact(
-                            &mut self.ram_pageable[pi * self.slab_bytes..(pi + 1) * self.slab_bytes],
-                        )?;
+                        bulk_file.read_exact(self.ram_pageable.slot_slice_mut(pi))?;
                     }
                     cur_file_pos += self.slab_bytes as u64;
                     self.ram_slot_owner[rslot] = Some((l, e));
@@ -4441,7 +4540,6 @@ impl<B: ComputeBackend> TideExpertPager<B> {
     }
 
     fn ensure_ram_tier_capacity(&mut self, overflow_experts: usize) -> Result<()> {
-        const RAM_CHUNK_SLOTS: usize = 128;
         if self.cfg_ram_budget_mb == 0 {
             return Ok(());
         }
@@ -4473,13 +4571,15 @@ impl<B: ComputeBackend> TideExpertPager<B> {
                 }
             }
         }
-        let new_pageable_slots = desired_ram_cap.saturating_sub(self.ram_pinned_cap);
-        if new_pageable_slots * self.slab_bytes > self.ram_pageable.len() {
+        let target_pageable_slots = desired_ram_cap.saturating_sub(self.ram_pinned_cap);
+        let add_pageable = target_pageable_slots.saturating_sub(self.ram_pageable.total_slots());
+        if add_pageable > 0 {
             self.ram_pageable
-                .resize(new_pageable_slots * self.slab_bytes, 0);
+                .grow(add_pageable, RAM_CHUNK_SLOTS, self.log_tag);
         }
-        self.ram_slot_owner.resize(desired_ram_cap, None);
-        self._ram_cap = desired_ram_cap;
+        let actual_ram_cap = self.ram_pinned_cap + self.ram_pageable.total_slots();
+        self.ram_slot_owner.resize(actual_ram_cap, None);
+        self._ram_cap = actual_ram_cap;
         Ok(())
     }
 
@@ -4658,7 +4758,8 @@ impl<B: ComputeBackend> TideExpertPager<B> {
             unsafe {
                 let src = this.backend.pinned_as_mut_slice(this.dma_pinned)?;
                 for &(di, pi) in batch.iter() {
-                    this.ram_pageable[pi * slab_bytes..(pi + 1) * slab_bytes]
+                    this.ram_pageable
+                        .slot_slice_mut(pi)
                         .copy_from_slice(&src[di * slab_bytes..(di + 1) * slab_bytes]);
                 }
             }
@@ -5140,7 +5241,7 @@ impl<B: ComputeBackend> Drop for TideExpertPager<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::tier_counts;
+    use super::{tier_counts, PageableRamPool, RAM_CHUNK_SLOTS};
 
     #[test]
     fn unseeded_placement_uses_every_available_overflow_slot() {
@@ -5159,5 +5260,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pageable_ram_pool_grows_without_doubling_or_moving_existing_slabs() {
+        // Mirror the exact Issue #21 geometry ratio (12,490 initial slots + 62 delta slots on
+        // Elastic KV growth) with a tiny slab size so the test runs in <1 ms.
+        let slab_bytes = 64usize;
+        let initial_slots = 12_490usize;
+        let delta_slots = 62usize;
+        let mut pool = PageableRamPool::new(slab_bytes);
+
+        assert!(pool.is_empty());
+        assert_eq!(pool.grow(initial_slots, RAM_CHUNK_SLOTS, "test"), initial_slots);
+        assert_eq!(pool.total_slots(), initial_slots);
+        assert_eq!(pool.chunks.len(), initial_slots.div_ceil(RAM_CHUNK_SLOTS));
+
+        // Stamp every initial slot and record raw pointers to verify zero relocation on growth.
+        let mut ptrs = Vec::with_capacity(initial_slots);
+        for i in 0..initial_slots {
+            pool.slot_slice_mut(i)[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            ptrs.push(pool.slot_ptr(i));
+        }
+
+        assert_eq!(pool.grow(delta_slots, RAM_CHUNK_SLOTS, "test"), delta_slots);
+        assert_eq!(pool.total_slots(), initial_slots + delta_slots);
+        // Only a single exact-sized delta chunk is appended (no 2x capacity doubling!).
+        assert_eq!(pool.chunks.len(), initial_slots.div_ceil(RAM_CHUNK_SLOTS) + 1);
+        let (last_buf, last_slots) = pool.chunks.last().unwrap();
+        assert_eq!(*last_slots, delta_slots);
+        assert_eq!(last_buf.len(), delta_slots * slab_bytes);
+        assert_eq!(last_buf.capacity(), delta_slots * slab_bytes);
+
+        // Every existing slot's address and payload remain untouched (doorbell slab_ptrs stay valid).
+        for (i, &orig_ptr) in ptrs.iter().enumerate() {
+            assert_eq!(pool.slot_ptr(i), orig_ptr);
+            assert_eq!(&pool.slot_slice(i)[..8], &(i as u64).to_le_bytes());
+        }
+        // New delta slots are zero-initialized and writable.
+        for i in initial_slots..initial_slots + delta_slots {
+            assert!(pool.slot_slice(i).iter().all(|&b| b == 0));
+            pool.slot_slice_mut(i)[0] = 0xAB;
+            assert_eq!(pool.slot_slice(i)[0], 0xAB);
+        }
+    }
+
+    #[test]
+    fn pageable_ram_pool_handles_oom_without_aborting() {
+        let mut pool = PageableRamPool::new(1024);
+        assert_eq!(pool.grow(4, 2, "test"), 4);
+        let p0 = pool.slot_ptr(0);
+        pool.slot_slice_mut(0)[0] = 42;
+
+        // Requesting an impossible single chunk fails cleanly via `try_reserve_exact` instead of aborting.
+        let mut huge = PageableRamPool::new(usize::MAX / 4);
+        assert_eq!(huge.grow(1, 1, "test"), 0);
+        assert!(huge.is_empty());
+
+        // Existing pool remains completely intact.
+        assert_eq!(pool.slot_ptr(0), p0);
+        assert_eq!(pool.slot_slice(0)[0], 42);
     }
 }
