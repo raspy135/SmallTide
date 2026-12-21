@@ -1811,6 +1811,12 @@ pub trait ComputeBackend: Send + Sync {
     fn auto_graph_branch(&self, _stream: Stream) {}
     fn auto_graph_join(&self, _stream: Stream) {}
 
+    /// Auto-graph counters `(graph replays, kernels replayed, argument updates, kernels
+    /// launched eagerly, graphs built)`; `None` when the backend has no auto-graph.
+    fn auto_graph_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        None
+    }
+
     /// GPU-side 256-expert prefill MoE grouper (`all_resident == true`, zero D2H route sync!).
     #[allow(clippy::too_many_arguments)]
     fn qwen4_moe_group_prefill_256(
