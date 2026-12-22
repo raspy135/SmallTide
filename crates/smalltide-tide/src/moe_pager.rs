@@ -21,7 +21,7 @@ use smalltide_core::{
     ComputeBackend, DeviceBuf, DType, Event, ExpertId, PhysicalLayerId, PinnedBuf, Result,
     SmallTideError, Stream,
 };
-use smalltide_io::stide_pack::{ExpertSlabLayout, StidePackReader};
+use smalltide_io::stide_pack::{ExpertSlabHeader, ExpertSlabLayout, StidePackReader};
 use smalltide_io::win_direct_io::AlignedBuffer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1476,6 +1476,271 @@ impl<B: ComputeBackend> TideExpertPager<B> {
         };
         pager.refresh_rescue_table()?;
         Ok(pager)
+    }
+
+    /// Initializes a **zero-file, zero-RAM-pool** synthetic VRAM-only expert pool for performance
+    /// benchmarking on low-DRAM machines (e.g. 16 GB VRAM + 16 GB system DRAM, no 60 GB model
+    /// checkpoint required). Allocates `vram_budget_mb` of VRAM filled with valid neuron-major
+    /// MXFP4 slabs (~15% ReLU^2 active sparsity) and aliases all `(layer, expert)` pairs across
+    /// the VRAM pool with `all_resident = true` (100% VRAM hit, 0 MB Tier-1 RAM, 0 disk I/O).
+    pub fn initialize_synthetic(
+        backend: Arc<B>,
+        geom: MoePagerGeometry,
+        expert_dtype: DType,
+        vram_budget_mb: usize,
+        copy_stream: Stream,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let layout = geom.layout;
+        let num_layers = geom.num_layers;
+        let num_experts = geom.num_experts;
+        let top_k = geom.top_k;
+        let log_tag = geom.log_tag;
+        let total_experts = num_layers * num_experts;
+        let slab_bytes = layout.aligned_slab_bytes;
+
+        let budget_bytes = if vram_budget_mb > 0 {
+            vram_budget_mb * 1024 * 1024
+        } else {
+            let info = backend.device_info()?;
+            let free = info.free_vram_bytes.saturating_sub(1536 * 1024 * 1024);
+            free.min(4096 * 1024 * 1024)
+        };
+        let vram_cap = (budget_bytes / slab_bytes).clamp(32, total_experts);
+        let pool_bytes = vram_cap * slab_bytes;
+        let expert_pool = backend.alloc_device(pool_bytes)?;
+
+        // Build 8 distinct realistic neuron-major MXFP4 slabs (~15% positive W1 rows -> realistic
+        // ~85% ReLU^2 sparsity so sparse W2 bitmask timings match real Mistral 5 Nano workloads!)
+        // and stream them across the VRAM pool via a tiny 8-slab pinned staging buffer (~26 MiB RAM).
+        let dma_pinned_slots = 8usize.min(vram_cap);
+        let dma_pinned = backend.alloc_pinned(dma_pinned_slots * slab_bytes)?;
+        let latent = geom.expert_in_dim;
+        let inter = geom.expert_inter_dim;
+        unsafe {
+            let dst = backend.pinned_as_mut_slice(dma_pinned)?;
+            for s in 0..dma_pinned_slots {
+                let base = s * slab_bytes;
+                dst[base..base + slab_bytes].fill(0);
+                let mut hdr = ExpertSlabHeader {
+                    w13_outer_scale: 1.0,
+                    w2_outer_scale: 1.0,
+                    w13_weight_offset: layout.w13_weight_offset as u32,
+                    w13_scale_offset: layout.w13_scale_offset as u32,
+                    w2_weight_offset: layout.w2_weight_offset as u32,
+                    w2_scale_offset: layout.w2_scale_offset as u32,
+                    dtype_tag: 4,
+                    _reserved: [0; 9],
+                };
+                hdr._reserved[0] = 1; // Neuron-major W2 (`nc_moe_w2_neuron_major_sparse` + bitmask!)
+                let hdr_bytes = std::slice::from_raw_parts(
+                    &hdr as *const ExpertSlabHeader as *const u8,
+                    std::mem::size_of::<ExpertSlabHeader>(),
+                );
+                dst[base..base + hdr_bytes.len()].copy_from_slice(hdr_bytes);
+
+                let w1_row_bytes = latent / 2;
+                let w1_s_row = latent / 32;
+                for n in 0..inter {
+                    let active_row = (n + s) % 7 == 0; // ~14.3% active neurons
+                    let sign_bit = if active_row { 0u8 } else { 8u8 };
+                    let roff = base + layout.w13_weight_offset + n * w1_row_bytes;
+                    let pat_lo = ((s * 3 + n) % 3) as u8 | sign_bit;
+                    let pat_hi = ((s * 5 + n + 1) % 3) as u8 | sign_bit;
+                    let bval = pat_lo | (pat_hi << 4);
+                    dst[roff..roff + w1_row_bytes].fill(bval);
+                    let soff = base + layout.w13_scale_offset + n * w1_s_row;
+                    dst[soff..soff + w1_s_row].fill(119); // 2^-8 -> bounded activations
+                }
+                let w2_off = base + layout.w2_weight_offset;
+                for (i, b) in dst[w2_off..w2_off + layout.w2_weight_bytes].iter_mut().enumerate() {
+                    let lo = ((s * 7 + i) & 3) as u8 | if (i & 1) == 0 { 0 } else { 8 };
+                    let hi = ((s * 11 + i) & 3) as u8 | if (i & 2) == 0 { 0 } else { 8 };
+                    *b = lo | (hi << 4);
+                }
+                let s2_off = base + layout.w2_scale_offset;
+                dst[s2_off..s2_off + layout.w2_scale_bytes].fill(119);
+            }
+        }
+        let mut uploaded = 0usize;
+        while uploaded < vram_cap {
+            let take = (vram_cap - uploaded).min(dma_pinned_slots);
+            backend.memcpy_h2d_async(
+                expert_pool,
+                uploaded * slab_bytes,
+                dma_pinned,
+                0,
+                take * slab_bytes,
+                copy_stream,
+            )?;
+            uploaded += take;
+        }
+        backend.sync_stream(copy_stream)?;
+
+        let slot_update_pinned = backend.alloc_pinned(num_experts * 4)?;
+        let mut slot_tables_gpu = Vec::with_capacity(num_layers);
+        let mut slot_tables_host = Vec::with_capacity(num_layers);
+        let mut vram_bytes = pool_bytes;
+        for layer in 0..num_layers {
+            let row: Vec<u32> = (0..num_experts)
+                .map(|e| ((layer * num_experts + e) % vram_cap) as u32)
+                .collect();
+            let buf = backend.alloc_device(num_experts * 4)?;
+            vram_bytes += num_experts * 4;
+            unsafe {
+                let dst = backend.pinned_as_mut_slice(slot_update_pinned)?;
+                let src = std::slice::from_raw_parts(row.as_ptr() as *const u8, num_experts * 4);
+                dst[..num_experts * 4].copy_from_slice(src);
+            }
+            backend.memcpy_h2d_async(buf, 0, slot_update_pinned, 0, num_experts * 4, copy_stream)?;
+            backend.sync_stream(copy_stream)?;
+            slot_tables_gpu.push(buf);
+            slot_tables_host.push(row);
+        }
+
+        let rescue_only_st_gpu = backend.alloc_device(num_experts * 4)?;
+        let merged_st_gpu = backend.alloc_device(num_experts * 4)?;
+        let all_present_st_gpu = backend.alloc_device(num_experts * 4)?;
+        vram_bytes += 3 * num_experts * 4;
+        let all_present_host: Vec<u32> = (0..num_experts as u32).collect();
+        unsafe {
+            let dst = backend.pinned_as_mut_slice(slot_update_pinned)?;
+            let src = std::slice::from_raw_parts(all_present_host.as_ptr() as *const u8, num_experts * 4);
+            dst[..num_experts * 4].copy_from_slice(src);
+        }
+        backend.memcpy_h2d_async(all_present_st_gpu, 0, slot_update_pinned, 0, num_experts * 4, copy_stream)?;
+        backend.sync_stream(copy_stream)?;
+
+        let route_ready_event = backend.create_event()?;
+        let rescue_done_event = backend.create_event()?;
+        let adapt_done_event = backend.create_event()?;
+        let prefill_batch_events = [backend.create_event()?, backend.create_event()?];
+        let prefill_dma_events = [backend.create_event()?, backend.create_event()?];
+        let route_renorm_pinned = backend.alloc_pinned(64 * 2 * top_k * 4)?;
+        let nvme_buf = AlignedBuffer::alloc(4096)?;
+
+        let stats = TidePagerStats {
+            total_experts,
+            vram_resident: vram_cap,
+            ram_warm: 0,
+            nvme_cold: 0,
+            rescue_ring_slots: 0,
+            slab_bytes,
+            ..Default::default()
+        };
+        eprintln!(
+            "[{log_tag}] Synthetic VRAM-only pool ready in {:.2}s: {vram_cap} unique MXFP4 slabs ({:.0} MiB VRAM, 0 MiB RAM pool, 100% VRAM hit)",
+            t0.elapsed().as_secs_f64(),
+            pool_bytes as f64 / (1024.0 * 1024.0),
+        );
+
+        Ok(Self {
+            backend,
+            db: None,
+            stide_path: PathBuf::new(),
+            layout,
+            doorbell_geom: geom.doorbell_geom,
+            log_tag,
+            expert_dtype,
+            cfg_rescue_ring_slots: 0,
+            cfg_ram_budget_mb: 0,
+            num_layers,
+            num_experts,
+            top_k,
+            slab_bytes,
+            expert_pool,
+            vmm_pool: None,
+            vram_cap,
+            ring_cap: 0,
+            slot_tables_gpu,
+            slot_tables_host,
+            rescue_only_st_gpu,
+            merged_st_gpu,
+            all_present_st_gpu,
+            rescue_only_st_host: vec![MISSING_SLOT; num_experts],
+            merged_st_host: vec![MISSING_SLOT; num_experts],
+            cpu_moe_pool: None,
+            doorbell_ring_dev: None,
+            doorbell_ring_pinned: None,
+            doorbell_coord: None,
+            decode_rescue: None,
+            direct_pcie_decode: false,
+            direct_pcie_mtp_draft: false,
+            direct_pcie_complete: false,
+            direct_hit_counts_dev: None,
+            direct_hit_counts_host: Vec::new(),
+            direct_decode_tokens: 0,
+            doorbell_seq: 0,
+            doorbell_active_range: (0, num_layers),
+            defer_doorbell_finish: false,
+            pending_doorbell_step: None,
+            cpu_x_pinned: None,
+            cpu_out_pinned: None,
+            prefill_cpu_x_pinned: None,
+            prefill_cpu_out_pinned: None,
+            cpu_hidden: geom.expert_in_dim,
+            cpu_inter: geom.expert_inter_dim,
+            prompt_hist: vec![0u32; total_experts],
+            prompt_hist_tokens: 0,
+            adapt_every: 0,
+            adapt_swaps: 0,
+            decode_windows_since_adapt: 0,
+            adapt_window_hits: 0,
+            adapt_window_misses: 0,
+            adapt_in_flight: false,
+            adapt_staging_live: false,
+            adapt_dma_live: false,
+            adapt_done_event,
+            prefill_batch_events,
+            prefill_dma_events,
+            all_ram_backed: false,
+            ram_backing: Vec::new(),
+            lru_clock: 0,
+            last_used: vec![vec![0u64; num_experts]; num_layers],
+            vram_slot_owner: vec![None; vram_cap],
+            ram_pinned_chunks: Vec::new(),
+            ram_pinned_cap: 0,
+            ram_pageable: PageableRamPool::new(slab_bytes),
+            _ram_cap: 0,
+            ram_slot_owner: Vec::new(),
+            ram_evict_cursor: 0,
+            tier_map: (0..num_layers)
+                .map(|l| {
+                    (0..num_experts)
+                        .map(|e| ExpertTier::VramResident(((l * num_experts + e) % vram_cap) as u32))
+                        .collect()
+                })
+                .collect(),
+            heat: vec![vec![0.0f32; num_experts]; num_layers],
+            priors_path: None,
+            priors_update: false,
+            priors_tokens: 0,
+            priors_dirty_tokens: 0,
+            priors_weights: vec![vec![0.0f64; num_experts]; num_layers],
+            rescue_mode: TideRescueMode::Disabled,
+            rescue_threshold: 0.10,
+            rescue_must_threshold: 0.25,
+            rescue_budget: 0,
+            step_rescues_used: 0,
+            nvme_step_rescues_used: 0,
+            copy_stream,
+            route_ready_event,
+            rescue_done_event,
+            dma_pinned,
+            dma_pinned_slots,
+            slot_update_pinned,
+            route_renorm_pinned,
+            nvme_buf,
+            all_resident: true,
+            stats,
+            vram_bytes,
+            watch_routes: false,
+            mapped_ring: None,
+            ring_current: None,
+            events: EventLog::default(),
+            routes: RouteLog::default(),
+            pending_route: Vec::new(),
+        })
     }
 
     // Called at initialization, after synchronized partition swaps, and after a resize.

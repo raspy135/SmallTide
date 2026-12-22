@@ -287,6 +287,149 @@ impl<B: ComputeBackend> NemoChonkEngine<B> {
         })
     }
 
+    /// Initializes a **zero-file, low-DRAM synthetic Mistral 5 Nano engine** for GPU kernel &
+    /// architecture benchmarking on 16 GB VRAM + 16 GB DRAM PCs (e.g. RX 9070 XT).
+    /// Output tokens are meaningless, while every dense projection, GDP/DSA attention, Wide-Residual,
+    /// MXFP4 MoE slab read, and LM-head executes at exact production shapes with 100% VRAM hit.
+    pub fn load_synthetic(backend: Arc<B>, ecfg: NemoChonkEngineConfig) -> Result<Self> {
+        let t0 = Instant::now();
+        let cfg = NemoChonkConfig::nemochonk_nano_default();
+        let compute_stream = backend.create_stream(QueueKind::Compute)?;
+        let copy_stream = backend.create_stream(QueueKind::AsyncCopyH2D)?;
+
+        let load_mtp = cfg.has_mtp && ecfg.mtp_depth > 0;
+        let weights = NemoChonkDenseWeights::load_synthetic(
+            Arc::clone(&backend),
+            &cfg,
+            ecfg.dense_precision,
+            load_mtp,
+            compute_stream,
+        )?;
+
+        let num_lanes = ecfg.num_lanes.clamp(1, 8);
+        let max_seq = ecfg.max_seq.max(512);
+        let total_dsa = cfg.total_dsa_layers();
+        let init_kv_tokens = if ecfg.kv_pool_tokens > 0 {
+            ecfg.kv_pool_tokens.max(512)
+        } else {
+            max_seq
+        };
+        let mut kv_pool = Fp8KvPool::allocate(
+            Arc::clone(&backend),
+            total_dsa,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            init_kv_tokens,
+        )?;
+        let ik_pool = NemoChonkIkPool::allocate(
+            Arc::clone(&backend),
+            total_dsa,
+            cfg.dsa_head_dim,
+            kv_pool.total_pages,
+        )?;
+
+        let mut lanes = Vec::with_capacity(num_lanes);
+        let mut lanes_vram = 0usize;
+        for _ in 0..num_lanes {
+            let l = NemoChonkSeqState::allocate(Arc::clone(&backend), &cfg, max_seq)?;
+            lanes_vram += l.vram_bytes;
+            lanes.push(l);
+        }
+
+        let mtp_depth = if cfg.has_mtp && weights.mtp.is_some() {
+            ecfg.mtp_depth.min(NC_VERIFY_MAX_ROWS - 1)
+        } else {
+            0
+        };
+        let max_rows = ecfg.prefill_chunk.max(16);
+        let sc = NemoChonkScratch::allocate(
+            Arc::clone(&backend),
+            &cfg,
+            max_rows,
+            max_seq,
+            mtp_depth > 0,
+        )?;
+        for l in &mut lanes {
+            l.reset(&cfg, &mut kv_pool, compute_stream)?;
+        }
+        backend.sync_stream(compute_stream)?;
+
+        let geom = MoePagerGeometry {
+            num_layers: cfg.total_packed_moe_layers(),
+            num_experts: cfg.num_experts,
+            top_k: cfg.num_experts_per_tok,
+            expert_in_dim: cfg.moe_latent_dim,
+            expert_inter_dim: cfg.moe_intermediate_size,
+            layout: ExpertSlabLayout::for_mxfp4_two_mat(
+                cfg.moe_latent_dim,
+                cfg.moe_intermediate_size,
+            ),
+            doorbell_geom: DoorbellGeometry::nemochonk(),
+            seed_priors_path: "profiles/nemochonk-nano-priors.json",
+            log_tag: "nemochonk-synth",
+        };
+        let pager = TideExpertPager::initialize_synthetic(
+            Arc::clone(&backend),
+            geom,
+            DType::MXFP4,
+            ecfg.pager.vram_budget_mb,
+            copy_stream,
+        )?;
+
+        let vram_pressure = VramPressureController::from_env(
+            false,
+            0,
+            pager.vram_cap,
+            pager.vram_cap,
+            cfg.total_packed_moe_layers(),
+        );
+        let fused_lmhead_supported = matches!(weights.lm_head, NemoChonkLinearWeight::Fp8 { k_cols, .. } if k_cols <= 4096 && k_cols % 16 == 0)
+            && std::env::var("SMALLTIDE_FUSED_LMHEAD")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+                .unwrap_or(true);
+
+        let total_vram_mib = (weights.vram_bytes
+            + kv_pool.vram_bytes
+            + ik_pool.vram_bytes
+            + lanes_vram
+            + sc.vram_bytes
+            + pager.vram_bytes) as f64
+            / (1024.0 * 1024.0);
+        eprintln!(
+            "[nemochonk-synth] Ready in {:.2}s | total VRAM = {:.0} MiB (dense={:.0}, kv+ik={:.0}, lanes={}x{:.0}, scratch={:.0}, experts={:.0}) | mtp_depth={} | fused_lmhead={}",
+            t0.elapsed().as_secs_f64(),
+            total_vram_mib,
+            weights.vram_bytes as f64 / (1024.0 * 1024.0),
+            (kv_pool.vram_bytes + ik_pool.vram_bytes) as f64 / (1024.0 * 1024.0),
+            num_lanes,
+            (lanes_vram / num_lanes) as f64 / (1024.0 * 1024.0),
+            sc.vram_bytes as f64 / (1024.0 * 1024.0),
+            pager.vram_bytes as f64 / (1024.0 * 1024.0),
+            mtp_depth,
+            fused_lmhead_supported,
+        );
+
+        Ok(Self {
+            backend,
+            model_dir: PathBuf::from("<synthetic-nemochonk-nano>"),
+            cfg,
+            weights,
+            pager,
+            kv_pool,
+            ik_pool,
+            lanes,
+            sc,
+            prefill_chunk: ecfg.prefill_chunk.max(16),
+            mtp_depth,
+            spec_stats: SpecStats::default(),
+            compute_stream,
+            copy_stream,
+            elastic_kv: None,
+            vram_pressure,
+            fused_lmhead_supported,
+        })
+    }
+
     #[inline]
     pub fn num_lanes(&self) -> usize {
         self.lanes.len()

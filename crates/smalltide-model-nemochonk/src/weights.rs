@@ -1355,13 +1355,401 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
         })
     }
 
+    /// Allocates exact-shape synthetic dense weights directly in GPU VRAM (`~4.02 GiB` FP8)
+    /// using a compact 32 MiB pinned staging buffer and a 24 MiB synthetic embedding table
+    /// (`< 64 MiB` total host RAM!) so full-architecture benchmarks run on 16 GB-DRAM machines
+    /// without needing the 60 GB checkpoint on disk.
+    pub fn load_synthetic(
+        backend: Arc<B>,
+        cfg: &NemoChonkConfig,
+        precision: DensePrecision,
+        load_mtp: bool,
+        stream: Stream,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let h = cfg.hidden_size;
+        let v = cfg.vocab_size;
+
+        let mut up = WeightUploader::new(&*backend, stream, 32)?;
+        let synth_conn = WideConnCoeffs {
+            read_alpha: [0.5, 0.3, 0.2],
+            write_gamma: [0.95, 0.95, 0.95],
+            write_w: [0.35, 0.35, 0.35],
+        };
+
+        let sparse_w2_optin = std::env::var("SMALLTIDE_SPARSE_W2").is_ok_and(|v| v.trim() == "1")
+            && precision == DensePrecision::Fp8
+            && backend.supports_fp8_sparse_w2();
+
+        // Pre-fill a 32 MiB alternating FP8 pattern once so synthetic uploads run at full PCIe speed (< 1s)!
+        let fp8_b0 = f32_to_fp8_e4m3fn(0.125);
+        let fp8_b1 = f32_to_fp8_e4m3fn(-0.125);
+        let mut alt_pat = vec![0u8; up.staging_cap];
+        for (i, b) in alt_pat.iter_mut().enumerate() {
+            *b = if (i & 1) == 0 { fp8_b0 } else { fp8_b1 };
+        }
+        let mut alt_loaded = false;
+
+        let upload_1d_const = |up: &mut WeightUploader<'_, B>, len: usize, val: f32| -> Result<DeviceBuf> {
+            let v_f32 = vec![val; len];
+            up.upload_f32_slice(&v_f32)
+        };
+        let upload_linear_f32_synth =
+            |up: &mut WeightUploader<'_, B>, n_rows: usize, k_cols: usize, seed: usize| -> Result<NemoChonkLinearWeight> {
+                let mut vals = vec![0.0f32; n_rows * k_cols];
+                for (i, x) in vals.iter_mut().enumerate() {
+                    *x = ((((i * 17 + seed * 31) % 41) as f32) - 20.0) * 0.001;
+                }
+                let w = up.upload_f32_slice(&vals)?;
+                Ok(NemoChonkLinearWeight::F32 { w, n_rows, k_cols })
+            };
+        let mut upload_linear_quant_synth = |up: &mut WeightUploader<'_, B>,
+                                             n_rows: usize,
+                                             k_cols: usize,
+                                             seed: usize,
+                                             neg_bias_for_relu2: bool,
+                                             neuron_major: bool|
+         -> Result<NemoChonkLinearWeight> {
+            match precision {
+                DensePrecision::Fp8 => {
+                    let total = n_rows * k_cols;
+                    let w_dev = up.backend.alloc_device(total)?;
+                    up.vram_bytes += total;
+                    if !neg_bias_for_relu2 {
+                        if !alt_loaded {
+                            unsafe {
+                                let dst = up.backend.pinned_as_mut_slice(up.staging)?;
+                                dst[..up.staging_cap].copy_from_slice(&alt_pat);
+                            }
+                            alt_loaded = true;
+                        }
+                        let mut off = 0usize;
+                        while off < total {
+                            let take = (total - off).min(up.staging_cap);
+                            up.backend
+                                .memcpy_h2d_async(w_dev, off, up.staging, 0, take, up.stream)?;
+                            off += take;
+                        }
+                        up.backend.sync_stream(up.stream)?;
+                    } else {
+                        alt_loaded = false;
+                        let mut off = 0usize;
+                        while off < total {
+                            let take = (total - off).min(up.staging_cap);
+                            unsafe {
+                                let dst = up.backend.pinned_as_mut_slice(up.staging)?;
+                                let mut p = 0usize;
+                                while p < take {
+                                    let r = (off + p) / k_cols;
+                                    let row_rem = k_cols - ((off + p) % k_cols);
+                                    let span = row_rem.min(take - p);
+                                    let active = (r + seed) % 7 == 0;
+                                    let byte = if active {
+                                        f32_to_fp8_e4m3fn(0.25)
+                                    } else {
+                                        f32_to_fp8_e4m3fn(-0.25)
+                                    };
+                                    dst[p..p + span].fill(byte);
+                                    p += span;
+                                }
+                            }
+                            up.backend
+                                .memcpy_h2d_async(w_dev, off, up.staging, 0, take, up.stream)?;
+                            up.backend.sync_stream(up.stream)?;
+                            off += take;
+                        }
+                    }
+                    alt_loaded = false;
+                    let scales = vec![0.02f32; n_rows];
+                    let s_dev = up.upload_f32_slice(&scales)?;
+                    if neuron_major && n_rows % 16 == 0 && k_cols % 32 == 0 {
+                        Ok(NemoChonkLinearWeight::Fp8Nm {
+                            w: w_dev,
+                            scales: s_dev,
+                            n_rows,
+                            k_cols,
+                        })
+                    } else {
+                        Ok(NemoChonkLinearWeight::Fp8 {
+                            w: w_dev,
+                            scales: s_dev,
+                            n_rows,
+                            k_cols,
+                        })
+                    }
+                }
+                DensePrecision::Bf16 => {
+                    alt_loaded = false;
+                    let total_bytes = n_rows * k_cols * 2;
+                    let w_dev = up.backend.alloc_device(total_bytes)?;
+                    up.vram_bytes += total_bytes;
+                    let mut off = 0usize;
+                    while off < total_bytes {
+                        let take = (total_bytes - off).min(up.staging_cap);
+                        unsafe {
+                            let dst = up.backend.pinned_as_mut_slice(up.staging)?;
+                            let pat = ((0.005f32).to_bits() >> 16) as u16;
+                            let lo = (pat & 0xFF) as u8;
+                            let hi = (pat >> 8) as u8;
+                            for c in dst[..take].chunks_exact_mut(2) {
+                                c[0] = lo;
+                                c[1] = hi;
+                            }
+                        }
+                        up.backend
+                            .memcpy_h2d_async(w_dev, off, up.staging, 0, take, up.stream)?;
+                        up.backend.sync_stream(up.stream)?;
+                        off += take;
+                    }
+                    Ok(NemoChonkLinearWeight::Bf16 { w: w_dev, n_rows, k_cols })
+                }
+            }
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.blocks.len());
+        for (bi, spec) in cfg.blocks.iter().enumerate() {
+            let attn_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+            let mixer = match spec.mixer {
+                NemoChonkMixerKind::Gdp => {
+                    let conv_dim = cfg.gdp_conv_dim();
+                    let wqkv = upload_linear_quant_synth(&mut up, conv_dim, h, bi * 13 + 1, false, false)?;
+                    let wo_gate = upload_linear_quant_synth(&mut up, cfg.gdp_out_dim(), h, bi * 13 + 2, false, false)?;
+                    let w_decay = upload_linear_f32_synth(&mut up, cfg.gdp_heads, h, bi * 13 + 3)?;
+                    let w_beta = upload_linear_f32_synth(&mut up, cfg.gdp_beta_dim(), h, bi * 13 + 4)?;
+                    let conv1d_w = upload_1d_const(&mut up, conv_dim * cfg.gdp_conv_kernel, 0.25)?;
+                    let a_log = upload_1d_const(&mut up, cfg.gdp_heads, -2.0)?;
+                    let dt_bias = upload_1d_const(&mut up, cfg.gdp_heads, -0.5)?;
+                    let o_norm_w = upload_1d_const(&mut up, cfg.gdp_out_dim(), 1.0)?;
+                    let wo = upload_linear_quant_synth(&mut up, h, cfg.gdp_out_dim(), bi * 13 + 5, false, false)?;
+                    NemoChonkMixerWeights::Gdp(NemoChonkGdpWeights {
+                        wqkv,
+                        wo_gate,
+                        w_decay,
+                        w_beta,
+                        conv1d_w,
+                        a_log,
+                        dt_bias,
+                        o_norm_w,
+                        wo,
+                    })
+                }
+                NemoChonkMixerKind::DsaMqa => {
+                    let q_dim = cfg.n_q_heads * cfg.head_dim;
+                    let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+                    let wq = upload_linear_quant_synth(&mut up, q_dim, h, bi * 17 + 1, false, false)?;
+                    let wk = upload_linear_quant_synth(&mut up, kv_dim, h, bi * 17 + 2, false, false)?;
+                    let wv = upload_linear_quant_synth(&mut up, kv_dim, h, bi * 17 + 3, false, false)?;
+                    let wo = upload_linear_quant_synth(&mut up, h, q_dim, bi * 17 + 4, false, false)?;
+                    let indexer = if spec.dsa_sharing == NemoChonkDsaSharing::Full {
+                        let q_ln_w = upload_1d_const(&mut up, h, 1.0)?;
+                        let q_ln_b = upload_1d_const(&mut up, h, 0.0)?;
+                        let wq_b = upload_linear_quant_synth(
+                            &mut up,
+                            cfg.dsa_n_heads * cfg.dsa_head_dim,
+                            h,
+                            bi * 17 + 5,
+                            false,
+                            false,
+                        )?;
+                        let wk_idx = upload_linear_f32_synth(&mut up, cfg.dsa_head_dim, h, bi * 17 + 6)?;
+                        let k_ln_w = upload_1d_const(&mut up, cfg.dsa_head_dim, 1.0)?;
+                        let k_ln_b = upload_1d_const(&mut up, cfg.dsa_head_dim, 0.0)?;
+                        let weights_proj = upload_linear_f32_synth(&mut up, cfg.dsa_n_heads, h, bi * 17 + 7)?;
+                        Some(NemoChonkIndexerWeights {
+                            q_ln_w,
+                            q_ln_b,
+                            wq_b,
+                            wk: wk_idx,
+                            k_ln_w,
+                            k_ln_b,
+                            weights_proj,
+                        })
+                    } else {
+                        None
+                    };
+                    NemoChonkMixerWeights::Dsa(NemoChonkDsaWeights { wq, wk, wv, wo, indexer })
+                }
+            };
+            let ffn = match spec.ffn {
+                NemoChonkFfnKind::None => NemoChonkFfnWeights::None,
+                NemoChonkFfnKind::Dense { .. } => {
+                    let ffn_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+                    let w1 = upload_linear_quant_synth(&mut up, cfg.dense_inter_size, h, bi * 19 + 1, true, false)?;
+                    let w2 = upload_linear_quant_synth(&mut up, h, cfg.dense_inter_size, bi * 19 + 2, false, sparse_w2_optin)?;
+                    NemoChonkFfnWeights::Dense(NemoChonkDenseFfnWeights {
+                        conn: synth_conn,
+                        ffn_norm_w,
+                        w1,
+                        w2,
+                    })
+                }
+                NemoChonkFfnKind::ShortcutMoe { moe_layer_idx } => {
+                    let shortcut_pre_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+                    let gate = upload_linear_f32_synth(&mut up, cfg.num_experts, h, bi * 23 + 1)?;
+                    let router_biases = upload_1d_const(&mut up, cfg.num_experts, 0.0)?;
+                    let down_proj = upload_linear_quant_synth(&mut up, cfg.moe_latent_dim, h, bi * 23 + 2, false, false)?;
+                    let routed_norm_w = upload_1d_const(&mut up, cfg.moe_latent_dim, 1.0)?;
+                    let up_proj = upload_linear_quant_synth(&mut up, h, cfg.moe_latent_dim, bi * 23 + 3, false, false)?;
+                    let ffn_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+                    let shared_w1 = upload_linear_quant_synth(&mut up, cfg.moe_intermediate_size, h, bi * 23 + 4, true, false)?;
+                    let shared_w2 = upload_linear_quant_synth(&mut up, h, cfg.moe_intermediate_size, bi * 23 + 5, false, sparse_w2_optin)?;
+                    NemoChonkFfnWeights::ShortcutMoe(NemoChonkShortcutMoeWeights {
+                        moe_layer_idx,
+                        shortcut_alpha: [0.5, 0.3, 0.2],
+                        shortcut_pre_norm_w,
+                        gate,
+                        router_biases,
+                        down_proj,
+                        routed_norm_w,
+                        up_proj,
+                        ffn_conn: synth_conn,
+                        ffn_norm_w,
+                        shared_w1,
+                        shared_w2,
+                    })
+                }
+            };
+            blocks.push(NemoChonkBlockWeights {
+                spec: spec.clone(),
+                attn_conn: synth_conn,
+                attn_norm_w,
+                mixer,
+                ffn,
+            });
+        }
+
+        let final_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+        let lm_head = upload_linear_quant_synth(&mut up, v, h, 997, false, false)?;
+
+        let mtp = if load_mtp && cfg.has_mtp {
+            let q_dim = cfg.n_q_heads * cfg.head_dim;
+            let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            let norm_e_w = upload_1d_const(&mut up, h, 1.0)?;
+            let norm_h_w = upload_1d_const(&mut up, h, 1.0)?;
+            let linear = upload_linear_quant_synth(&mut up, h, 2 * h, 1001, false, false)?;
+            let attn_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+            let dsa = NemoChonkDsaWeights {
+                wq: upload_linear_quant_synth(&mut up, q_dim, h, 1002, false, false)?,
+                wk: upload_linear_quant_synth(&mut up, kv_dim, h, 1003, false, false)?,
+                wv: upload_linear_quant_synth(&mut up, kv_dim, h, 1004, false, false)?,
+                wo: upload_linear_quant_synth(&mut up, h, q_dim, 1005, false, false)?,
+                indexer: Some(NemoChonkIndexerWeights {
+                    q_ln_w: upload_1d_const(&mut up, h, 1.0)?,
+                    q_ln_b: upload_1d_const(&mut up, h, 0.0)?,
+                    wq_b: upload_linear_quant_synth(&mut up, cfg.dsa_n_heads * cfg.dsa_head_dim, h, 1006, false, false)?,
+                    wk: upload_linear_f32_synth(&mut up, cfg.dsa_head_dim, h, 1007)?,
+                    k_ln_w: upload_1d_const(&mut up, cfg.dsa_head_dim, 1.0)?,
+                    k_ln_b: upload_1d_const(&mut up, cfg.dsa_head_dim, 0.0)?,
+                    weights_proj: upload_linear_f32_synth(&mut up, cfg.dsa_n_heads, h, 1008)?,
+                }),
+            };
+            let shortcut_pre_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+            let gate = upload_linear_f32_synth(&mut up, cfg.num_experts, h, 1009)?;
+            let router_biases = upload_1d_const(&mut up, cfg.num_experts, 0.0)?;
+            let down_proj = upload_linear_quant_synth(&mut up, cfg.moe_latent_dim, h, 1010, false, false)?;
+            let routed_norm_w = upload_1d_const(&mut up, cfg.moe_latent_dim, 1.0)?;
+            let up_proj = upload_linear_quant_synth(&mut up, h, cfg.moe_latent_dim, 1011, false, false)?;
+            let ffn_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+            let shared_w1 = upload_linear_quant_synth(&mut up, cfg.moe_intermediate_size, h, 1012, true, false)?;
+            let shared_w2 = upload_linear_quant_synth(&mut up, h, cfg.moe_intermediate_size, 1013, false, sparse_w2_optin)?;
+            let mtp_final_norm_w = upload_1d_const(&mut up, h, 1.0)?;
+            Some(NemoChonkMtpWeights {
+                moe_layer_idx: cfg.mtp_moe_layer_idx().unwrap_or(cfg.num_trunk_moe_blocks),
+                dsa_layer_idx: cfg.num_dsa_blocks,
+                norm_e_w,
+                norm_h_w,
+                linear,
+                attn_norm_w,
+                dsa,
+                shortcut_pre_norm_w,
+                gate,
+                router_biases,
+                down_proj,
+                routed_norm_w,
+                up_proj,
+                ffn_norm_w,
+                shared_w1,
+                shared_w2,
+                final_norm_w: mtp_final_norm_w,
+            })
+        } else {
+            None
+        };
+
+        let vram_bytes = up.vram_bytes;
+        drop(up);
+
+        // Compact 4096-row synthetic BF16 embedding table (24 MiB RAM instead of 1.50 GiB!).
+        let synth_vocab = 4096usize.min(v);
+        let mut embed_tokens_bf16 = vec![0u16; synth_vocab * h];
+        for r in 0..synth_vocab {
+            for d in 0..h {
+                let f = ((((r * 131 + d * 17) % 1009) as f32) - 504.0) * 0.002;
+                embed_tokens_bf16[r * h + d] = (f.to_bits() >> 16) as u16;
+            }
+        }
+        let (draft_emb_dev, draft_emb_vocab) = if mtp.is_some() && backend.supports_nemochonk_zero_sync_draft() {
+            let dv_bytes = synth_vocab * h * 2;
+            match backend.alloc_host_mapped(dv_bytes) {
+                Ok((dev, pin)) => {
+                    let ok = unsafe {
+                        backend.pinned_as_mut_slice(pin).map(|dst| {
+                            let src = std::slice::from_raw_parts(embed_tokens_bf16.as_ptr() as *const u8, dv_bytes);
+                            dst[..dv_bytes].copy_from_slice(src);
+                        })
+                    };
+                    if ok.is_ok() {
+                        (Some((dev, pin)), synth_vocab)
+                    } else {
+                        let _ = backend.free_device(dev);
+                        let _ = backend.free_pinned(pin);
+                        (None, 0)
+                    }
+                }
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+
+        eprintln!(
+            "[nemochonk-weights] Synthetic 40 blocks{} ({:?}): dense VRAM = {:.2} GiB | compact Host-RAM emb = {:.0} MiB in {:.2}s",
+            if mtp.is_some() { " + 1 MTP layer" } else { "" },
+            precision,
+            vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            (embed_tokens_bf16.len() * 2) as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64()
+        );
+
+        Ok(Self {
+            backend,
+            embed_tokens_bf16,
+            draft_emb_dev,
+            draft_emb_vocab,
+            hidden_size: h,
+            vocab_size: v,
+            precision,
+            blocks,
+            readout_alpha: [0.5, 0.3, 0.2],
+            final_norm_w,
+            lm_head,
+            mtp,
+            vram_bytes,
+        })
+    }
+
     /// Converts `token_ids` into contiguous `[token_ids.len(), hidden_size]` FP32 embeddings in host memory.
     #[inline]
     pub fn embed_tokens_into_f32(&self, token_ids: &[u32], out_f32: &mut [f32]) {
         let h = self.hidden_size;
         let v = self.vocab_size;
+        let avail = (self.embed_tokens_bf16.len() / h).max(1);
         for (r, &tid) in token_ids.iter().enumerate() {
-            let id = (tid as usize).min(v - 1);
+            let id = if avail < v {
+                (tid as usize) % avail
+            } else {
+                (tid as usize).min(v - 1)
+            };
             let src = &self.embed_tokens_bf16[id * h..(id + 1) * h];
             let dst = &mut out_f32[r * h..(r + 1) * h];
             for (d, &b) in dst.iter_mut().zip(src.iter()) {
