@@ -560,7 +560,7 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
             backend.auto_graph_branch(stream);
         }
         if rest_segs.len() > 1
-            && rows <= 8
+            && rows <= 16
             && rest_segs
                 .iter()
                 .all(|sg| !sg.is_bf16 && sg.row_scales.is_none() && sg.k_cols % 4 == 0)
@@ -1196,19 +1196,23 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
         })
     }
 
-    /// Loads control/router projections (`gate`, `indexer.wk`, `w_beta`, `w_decay`) in native BF16
-    /// when `SMALLTIDE_NC_CONTROL_BF16` != `"0"` (default ON: 2x less VRAM & weight bandwidth, uses
-    /// `cp.async` double-buffered `gemm_bf16_staged` in prefill!), falling back to FP32 otherwise
-    /// or when the checkpoint tensor is not BF16.
+    /// Loads control/router projections (`gate`, `indexer.wk`, `w_beta`, `w_decay`) in exact FP32
+    /// by default (lossless 0-ULP upcast from BF16, single-launch PDL-safe `gemv_multi_f32_few_kw`,
+    /// zero `f32_to_bf16_multi` / `xstream_sk` / `splitk_reduce_f32` overhead) unless
+    /// `SMALLTIDE_NC_CONTROL_BF16=1` is set or `keep_bf16_default` is true (e.g. `moe.gate` in
+    /// `DensePrecision::Bf16`, which uses a `pico12 v2` decode sidecar).
     fn load_linear_control(
         &mut self,
         st: &mut ShardedSafetensors,
         name: &str,
         exp_n: usize,
         exp_k: usize,
+        keep_bf16_default: bool,
     ) -> Result<NemoChonkLinearWeight> {
-        let use_bf16 = std::env::var("SMALLTIDE_NC_CONTROL_BF16")
-            .map_or(true, |v| v.trim() != "0");
+        let use_bf16 = match std::env::var("SMALLTIDE_NC_CONTROL_BF16") {
+            Ok(v) => v.trim() != "0",
+            Err(_) => keep_bf16_default,
+        };
         if use_bf16 {
             let (_, _, byte_len, dtype, shape) = st.tensor_meta(name)?;
             if dtype == "BF16" && shape.as_slice() == [exp_n, exp_k] {
@@ -1436,8 +1440,13 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
             let q_ln_b = self.load_1d_f32(st, &format!("{ipfx}.q_input_norm.bias"), h)?;
             let wq_b =
                 self.load_linear_dense(st, &format!("{ipfx}.wq_b.weight"), idx_q_dim, h, prec)?;
-            let wk_idx =
-                self.load_linear_control(st, &format!("{ipfx}.wk.weight"), cfg.dsa_head_dim, h)?;
+            let wk_idx = self.load_linear_control(
+                st,
+                &format!("{ipfx}.wk.weight"),
+                cfg.dsa_head_dim,
+                h,
+                false,
+            )?;
             let k_ln_w =
                 self.load_1d_f32(st, &format!("{ipfx}.k_norm.weight"), cfg.dsa_head_dim)?;
             let k_ln_b = self.load_1d_f32(st, &format!("{ipfx}.k_norm.bias"), cfg.dsa_head_dim)?;
@@ -1509,6 +1518,20 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
         }
 
         let mut up = WeightUploader::new(&*backend, stream, 64)?;
+        // On bandwidth-bound unified-memory GPUs (GB10 / DGX Spark, 241 GB/s), keeping
+        // the 28+1 `moe.gate` router matrices (`[512, 3072]`) in BF16 saves `88 MiB/step`
+        // (`~0.37 ms/step`), whereas discrete high-bandwidth GPUs (RTX PRO 6000, 1.8 TB/s)
+        // win by keeping `moe.gate` in F32 (single-launch PDL-safe `gemv_multi_f32_few_kw`,
+        // zero `f32_to_bf16_multi` / `splitk_reduce_f32` overhead).
+        let is_bw_bound_unified = backend
+            .device_info()
+            .map(|d| {
+                let n = d.device_name.to_ascii_lowercase();
+                let a = d.arch_name.to_ascii_lowercase();
+                n.contains("gb10") || n.contains("dgx spark") || a.contains("sm_121")
+            })
+            .unwrap_or(false);
+        let keep_gate_bf16 = precision == DensePrecision::Bf16 || is_bw_bound_unified;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
 
         // 2. Load all 40 fused decoder blocks (`72` sublayers).
@@ -1539,12 +1562,19 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         precision,
                     )?;
                     let wo_gate = up.load_linear_dense(&mut st, &format!("{apfx}.wo_gate.weight"), d_o, h, precision)?;
-                    let w_decay = up.load_linear_control(&mut st, &format!("{apfx}.w_decay.weight"), cfg.gdp_heads, h)?;
+                    let w_decay = up.load_linear_control(
+                        &mut st,
+                        &format!("{apfx}.w_decay.weight"),
+                        cfg.gdp_heads,
+                        h,
+                        false,
+                    )?;
                     let w_beta = up.load_linear_control(
                         &mut st,
                         &format!("{apfx}.w_beta.weight"),
                         cfg.gdp_heads * cfg.gdp_householder,
                         h,
+                        false,
                     )?;
 
                     // Concatenate `[q_conv1d; k_conv1d; v_conv1d]` into ONE `[16896, 4]` f32 buffer!
@@ -1640,6 +1670,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         &format!("{m_pfx}.gate.weight"),
                         cfg.num_experts,
                         h,
+                        keep_gate_bf16,
                     )?;
                     let router_biases =
                         up.load_1d_f32(&mut st, &format!("{m_pfx}.router_biases"), cfg.num_experts)?;
@@ -1733,8 +1764,13 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
             )?;
             let shortcut_pre_norm_w =
                 up.load_1d_f32(&mut st, &format!("{mpfx}.shortcut_moe_pre_norm.weight"), h)?;
-            let gate =
-                up.load_linear_control(&mut st, &format!("{mpfx}.gate.weight"), cfg.num_experts, h)?;
+            let gate = up.load_linear_control(
+                &mut st,
+                &format!("{mpfx}.gate.weight"),
+                cfg.num_experts,
+                h,
+                keep_gate_bf16,
+            )?;
             let router_biases =
                 up.load_1d_f32(&mut st, &format!("{mpfx}.router_biases"), cfg.num_experts)?;
             let down_proj = up.load_linear_dense(

@@ -3332,11 +3332,18 @@ fn nemochonk_forward_rows_impl<B: ComputeBackend>(
                             && matches!(gdp.wo_gate, NemoChonkLinearWeight::Fp8 { n_rows, k_cols, .. } if n_rows >= 16 && k_cols == h);
                         let bf16_ok = matches!(gdp.w_decay, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h)
                             && matches!(gdp.w_beta, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h);
-                        if fp8_ok && bf16_ok {
-                            if let Some((x8, xsc, xb)) = nc_quant_subbufs(sc.x_mix, rows, h) {
-                                next_a_f32 = None;
+                        if fp8_ok {
+                            if bf16_ok {
+                                if let Some((x8, xsc, xb)) = nc_quant_subbufs(sc.x_mix, rows, h) {
+                                    next_a_f32 = None;
+                                    next_a_fp8 = Some((x8, xsc));
+                                    next_a_bf16 = Some(xb);
+                                }
+                            } else if let Some((x8, xsc, _)) = nc_quant_subbufs(sc.x_ffn, rows, h) {
+                                // Keep `sc.x_mix` FP32 intact for F32 `w_decay`/`w_beta`; stash FP8 in dead `sc.x_ffn`.
+                                next_a_f32 = Some(sc.x_mix);
                                 next_a_fp8 = Some((x8, xsc));
-                                next_a_bf16 = Some(xb);
+                                next_a_bf16 = None;
                             }
                         }
                     }
@@ -7856,11 +7863,17 @@ pub fn nemochonk_forward_prefill_short_batch<B: ComputeBackend>(
                             && matches!(gdp.wo_gate, NemoChonkLinearWeight::Fp8 { n_rows, k_cols, .. } if n_rows >= 16 && k_cols == h);
                         let bf16_ok = matches!(gdp.w_decay, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h)
                             && matches!(gdp.w_beta, NemoChonkLinearWeight::Bf16 { k_cols, .. } if k_cols == h);
-                        if fp8_ok && bf16_ok {
-                            if let Some((x8, xsc, xb)) = nc_quant_subbufs(sc.x_mix, total_rows, h) {
-                                next_a_f32 = None;
+                        if fp8_ok {
+                            if bf16_ok {
+                                if let Some((x8, xsc, xb)) = nc_quant_subbufs(sc.x_mix, total_rows, h) {
+                                    next_a_f32 = None;
+                                    next_a_fp8 = Some((x8, xsc));
+                                    next_a_bf16 = Some(xb);
+                                }
+                            } else if let Some((x8, xsc, _)) = nc_quant_subbufs(sc.x_ffn, total_rows, h) {
+                                next_a_f32 = Some(sc.x_mix);
                                 next_a_fp8 = Some((x8, xsc));
-                                next_a_bf16 = Some(xb);
+                                next_a_bf16 = None;
                             }
                         }
                     }
