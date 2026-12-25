@@ -3270,6 +3270,7 @@ fn park_lane_if_eligible<B: ComputeBackend>(
             kv,
             prompt_end: lm.live_prompt_end,
             resumes: lm.live_resumes,
+            cache_salt: None,
             tick: 0,
             bytes,
         };
@@ -3901,14 +3902,14 @@ fn run_qwen4_serve_with<B: ComputeBackend>(
             let use_pc = prefix_cache_enabled && job.cache_prompt;
 
             let Some((lane, live_reuse)) =
-                select_idle_lane(&lane_meta, &lane_busy, &job.prompt_ids, use_pc)
+                select_idle_lane(&lane_meta, &lane_busy, &job.prompt_ids, use_pc, None)
             else {
                 pending.push_front(job);
                 break;
             };
 
             let park_hit = if use_pc {
-                parked.find_best(&job.prompt_ids, live_reuse)
+                parked.find_best(&job.prompt_ids, live_reuse, None)
             } else {
                 None
             };

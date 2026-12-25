@@ -15,6 +15,13 @@
 #include <stdint.h>
 #include <math.h>
 
+#ifndef SMALLTIDE_NC_PTR_BATCH8_DEFINED
+#define SMALLTIDE_NC_PTR_BATCH8_DEFINED
+struct NcPtrBatch8 {
+    uint64_t ptr[8];
+};
+#endif
+
 // ---------------------------------------------------------------------------
 // 1. Warp primitives (warpSize == 32 matches RDNA 4 Wave32)
 // ---------------------------------------------------------------------------
@@ -77,6 +84,37 @@ __device__ __forceinline__ uint4 st_ld_noalloc_u4(const uint4* p) {
 #endif
 }
 
+// L2-streaming global load (`L1::evict_first` + `L2::evict_first` via `createpolicy` cache hint)
+// for massive one-shot matrices like `lm_head` (~805 MiB) so they do not evict hot trunk weights,
+// active MoE experts, or KV cache from the 24 MB L2 on GB10 / Ada / Blackwell GPUs.
+__device__ __forceinline__ uint4 st_ld_l2_evict_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint4 v;
+    asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t st_ld_l2_evict_u32(const uint32_t* p) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::evict_first.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v)
+                 : "l"(p), "l"(policy));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
 __device__ __forceinline__ float4 st_ld_cs_f4(const float4* p) {
 #if __CUDA_ARCH__ >= 700
     float4 v;
@@ -112,6 +150,15 @@ __device__ __forceinline__ float wave32_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float wave32_min(float v) {
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
     return v;
 }
 

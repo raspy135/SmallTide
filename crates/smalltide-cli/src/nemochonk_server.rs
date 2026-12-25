@@ -140,7 +140,12 @@ impl HybridServingEngine for NemoChonkServingAdapter {
     }
 
     fn drafter_block_len(&self) -> usize {
-        self.engine.mtp_depth + 1
+        let base = self.engine.mtp_depth + 1;
+        if self.has_drafter() && smalltide_model_nemochonk::engine::suffix_spec_enabled() {
+            base.max(smalltide_model_nemochonk::engine::suffix_max_draft() + 1)
+        } else {
+            base
+        }
     }
 
     fn supports_vision(&self) -> bool {
@@ -296,6 +301,29 @@ impl HybridServingEngine for NemoChonkServingAdapter {
         self.engine.prefill_chunk_lane(lane, chunk, return_logits)
     }
 
+    fn short_prefill_batch_max_rows(&self) -> usize {
+        self.engine.short_prefill_batch_max_rows()
+    }
+
+    fn can_batch_short_prefill(&self, lane: usize, chunk_len: usize) -> bool {
+        self.engine.can_batch_short_prefill(lane, chunk_len)
+    }
+
+    fn prefill_short_batch(
+        &mut self,
+        items: &[(usize, &[u32])],
+    ) -> smalltide_core::Result<Vec<Vec<f32>>> {
+        self.engine.prefill_short_batch(items)
+    }
+
+    fn prefill_prompt_logprobs_lane(
+        &mut self,
+        lane: usize,
+        tokens: &[u32],
+    ) -> smalltide_core::Result<Option<(Vec<Option<f32>>, Vec<f32>)>> {
+        self.engine.prefill_prompt_logprobs_lane(lane, tokens).map(Some)
+    }
+
     fn decode_step_lane(&mut self, lane: usize, token: u32) -> smalltide_core::Result<Vec<f32>> {
         self.engine.decode_step_lane(lane, token)
     }
@@ -332,6 +360,23 @@ impl HybridServingEngine for NemoChonkServingAdapter {
         min_ps: &[f32],
     ) -> smalltide_core::Result<Vec<u32>> {
         self.engine.decode_step_batch(reqs, min_ps)
+    }
+
+    fn supports_batched_speculative(&self) -> bool {
+        self.engine.supports_batched_speculative()
+    }
+
+    fn batched_spec_depth(&self, batch_len: usize) -> usize {
+        self.engine.batched_spec_depth(batch_len)
+    }
+
+    fn speculative_step_batch(
+        &mut self,
+        reqs: &mut [BatchDecodeReq<'_>],
+        phases: &[PhaseTempConfig],
+        min_ps: &[f32],
+    ) -> smalltide_core::Result<Vec<Vec<u32>>> {
+        self.engine.decode_speculative_batch(reqs, phases, min_ps)
     }
 
     fn spec_stats(&self) -> SpecStats {
@@ -752,6 +797,22 @@ fn parse_nemochonk_cli(args: &[String]) -> ParsedNemoChonkCli {
     }
 }
 
+fn build_numeric_token_map(
+    tok: &smalltide_io::tokenizer::BpeTokenizer,
+) -> smalltide_model_nemochonk::suffix_spec::NumericTokenMap {
+    let vocab_size = tok.vocab_size() as u32;
+    smalltide_model_nemochonk::suffix_spec::NumericTokenMap::from_vocab_pieces(
+        (0..vocab_size).filter_map(|id| {
+            if tok.is_special(id) {
+                return None;
+            }
+            std::str::from_utf8(tok.token_bytes(id))
+                .ok()
+                .map(|s| (id, s))
+        }),
+    )
+}
+
 pub fn run_nemochonk_generate(args: &[String]) {
     let cli = parse_nemochonk_cli(args);
     let model_path = Path::new(&cli.model_dir);
@@ -766,10 +827,13 @@ pub fn run_nemochonk_generate(args: &[String]) {
         eprintln!("error: failed to initialize GPU backend (CUDA/HIP): {e}");
         std::process::exit(1);
     }));
-    let engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
+    let mut engine = NemoChonkEngine::load(Arc::clone(&backend), model_path, cli.ecfg).unwrap_or_else(|e| {
         eprintln!("error: failed to load NemoChonkEngine from '{}': {e}", model_path.display());
         std::process::exit(1);
     });
+    let nmap = build_numeric_token_map(&tok);
+    eprintln!("[nemochonk-suffix] NumericTokenMap ready: {} numeric tokens", nmap.len());
+    engine.set_numeric_token_map(nmap);
     let mut adapter = NemoChonkServingAdapter::text_only(engine);
     let formatter = NemoChonkFormatter {
         model_id: std::env::var("SMALLTIDE_MODEL_ID")
@@ -1045,6 +1109,9 @@ pub fn run_nemochonk_serve(args: &[String]) {
         eprintln!("error: failed to load NemoChonkEngine from '{}': {e}", model_path.display());
         std::process::exit(1);
     });
+    let nmap = build_numeric_token_map(&tok);
+    eprintln!("[nemochonk-suffix] NumericTokenMap ready: {} numeric tokens", nmap.len());
+    engine.set_numeric_token_map(nmap);
     // `serve` learns routing priors by default (saved to `tide_priors.json` next to the experts file,
     // loaded ahead of the bundled seed on the next start), like qwen4. With every expert in VRAM the
     // placement never changes and recording would read the routes back after every layer, so it stays

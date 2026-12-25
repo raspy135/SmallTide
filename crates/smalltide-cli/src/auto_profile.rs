@@ -1173,7 +1173,7 @@ pub fn plan_nemochonk_profile(hw: &HardwareSpec, model_dir: String) -> NemoChonk
             kv_initial_tokens: 65_536,
             kv_elastic: true,
             lanes: 4,
-            prefill_chunk: 1024,
+            prefill_chunk: 8192,
             expert_vram_mb: 0,
             expert_ram_mb: 0,
             prefix_cache_mib: 4096,
@@ -2121,6 +2121,7 @@ mod tests {
         assert_eq!(spark.max_seq, 262_144);
         assert_eq!(spark.lanes, 4);
         assert_eq!(spark.mtp_depth, 3);
+        assert_eq!(spark.prefill_chunk, 8192);
         assert_eq!((spark.expert_vram_mb, spark.expert_ram_mb), (0, 0));
         assert!(render_nemochonk_dotenv(&hw_spark, &spark).contains("SMALLTIDE_VRAM_PRESSURE=0\n"));
 
