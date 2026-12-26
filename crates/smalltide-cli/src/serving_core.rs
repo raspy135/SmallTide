@@ -3029,6 +3029,84 @@ pub fn kv_admission_fits(
 /// to satisfy `needed_additional` pages from the current KV+IK pool BEFORE allowing elastic
 /// pool growth (`nemochonk-kv-elastic`).
 const SHORT_PREFILL_MAX_LANE_ROWS: usize = 512;
+const SHORT_PREFILL_COALESCE_MAX_LANES: usize = 8;
+#[cfg(target_os = "linux")]
+const SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS: u64 = 4;
+#[cfg(not(target_os = "linux"))]
+const SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS: u64 = 0;
+const SHORT_PREFILL_COALESCE_DEFAULT_MAX_MS: u64 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortPrefillCoalesceCfg {
+    idle_ms: u64,
+    gap_ms: u64,
+    max_ms: u64,
+}
+
+impl ShortPrefillCoalesceCfg {
+    fn from_env() -> Self {
+        let idle_ms = match std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_MS") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                if matches!(s.as_str(), "0" | "false" | "off" | "no") {
+                    0
+                } else {
+                    s.parse::<u64>()
+                        .unwrap_or(SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS)
+                }
+            }
+            Err(_) => SHORT_PREFILL_COALESCE_DEFAULT_IDLE_MS,
+        };
+        if idle_ms == 0 {
+            return Self {
+                idle_ms: 0,
+                gap_ms: 0,
+                max_ms: 0,
+            };
+        }
+        let gap_ms = std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_GAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(idle_ms);
+        let max_ms = std::env::var("SMALLTIDE_SHORT_PREFILL_COALESCE_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(SHORT_PREFILL_COALESCE_DEFAULT_MAX_MS.max(idle_ms))
+            .max(idle_ms);
+        Self {
+            idle_ms,
+            gap_ms,
+            max_ms,
+        }
+    }
+}
+
+/// Returns `true` when the server should briefly wait for additional short prompts to coalesce
+/// into one batched short-prefill wave before admitting from idle.
+fn short_prefill_coalesce_should_wait(
+    pending_lens: &[(usize, bool, bool)],
+    max_lanes: usize,
+    max_total_rows: usize,
+) -> bool {
+    if max_total_rows == 0 || max_lanes < 2 || pending_lens.is_empty() {
+        return false;
+    }
+    let target_lanes = max_lanes.min(SHORT_PREFILL_COALESCE_MAX_LANES);
+    if pending_lens.len() >= target_lanes {
+        return false;
+    }
+    let mut total_rows = 0usize;
+    for &(len, has_images, want_prompt_logprobs) in pending_lens {
+        if len == 0 || len > SHORT_PREFILL_MAX_LANE_ROWS || has_images || want_prompt_logprobs {
+            return false;
+        }
+        total_rows = total_rows.saturating_add(len);
+        if total_rows >= max_total_rows {
+            return false;
+        }
+    }
+    true
+}
 
 /// Greedily packs eligible `(lane, rem_prompt)` short-prefill candidates (already in SRPF order)
 /// into one batch of at most `max_lanes` lanes and at most `max_total_rows` combined tokens.
@@ -3366,11 +3444,11 @@ pub fn run_hybrid_serve<E, F>(
 
         // 1. Drain newly arrived HTTP requests & admin queries (blocking when idle).
         let any_active = active.iter().any(|a| a.is_some());
-        if !any_active
+        let woke_from_idle = !any_active
             && pending.is_empty()
             && pending_reload.is_none()
-            && pending_host_job.borrow().is_none()
-        {
+            && pending_host_job.borrow().is_none();
+        if woke_from_idle {
             if !rebalanced_since_work && !engine.tide_metrics().all_resident {
                 if let Ok(rep) = engine.adaptive_rebalance(256) {
                     if rep.promoted > 0 {
@@ -3535,6 +3613,112 @@ pub fn run_hybrid_serve<E, F>(
                 decoded_tokens_total,
                 &mut pending_reload,
             );
+        }
+
+        // 1.25. Wave 20E: Adaptive arrival coalescing when waking from idle on a short prompt so
+        // concurrent C=2 / C=4 / C=8 bursts enter one batched short-prefill wave instead of
+        // splitting into 1+1 / 1+3 / 1+7 waves.
+        if woke_from_idle
+            && pending_reload.is_none()
+            && pending_host_job.borrow().is_none()
+            && !pending.is_empty()
+        {
+            let coalesce_cfg = ShortPrefillCoalesceCfg::from_env();
+            let short_batch_max_rows = engine.short_prefill_batch_max_rows();
+            if coalesce_cfg.idle_ms > 0 && short_batch_max_rows > 0 && n_lanes >= 2 {
+                let start = Instant::now();
+                let mut last_arrival = start;
+                let idle_dur = Duration::from_millis(coalesce_cfg.idle_ms);
+                let gap_dur = Duration::from_millis(coalesce_cfg.gap_ms);
+                let max_dur = Duration::from_millis(coalesce_cfg.max_ms);
+                let mut disconnected = false;
+                loop {
+                    if pending_reload.is_some() || pending_host_job.borrow().is_some() {
+                        break;
+                    }
+                    let summary: Vec<(usize, bool, bool)> = pending
+                        .iter()
+                        .map(|j| {
+                            (
+                                j.prompt_ids.len(),
+                                !j.images.is_empty(),
+                                j.want_prompt_logprobs,
+                            )
+                        })
+                        .collect();
+                    if !short_prefill_coalesce_should_wait(&summary, n_lanes, short_batch_max_rows)
+                    {
+                        break;
+                    }
+                    let elapsed_total = start.elapsed();
+                    if elapsed_total >= max_dur {
+                        break;
+                    }
+                    let win = if pending.len() == 1 {
+                        idle_dur
+                    } else {
+                        gap_dur
+                    };
+                    let elapsed_gap = last_arrival.elapsed();
+                    if elapsed_gap >= win {
+                        break;
+                    }
+                    let wait = (win - elapsed_gap).min(max_dur - elapsed_total);
+                    match msg_rx.recv_timeout(wait) {
+                        Ok(m) => {
+                            let before = pending.len();
+                            handle_admin(
+                                m,
+                                &mut engine,
+                                &mut pending,
+                                &active,
+                                &mut use_drafter,
+                                &mut prefix_cache_enabled,
+                                &mut last_map_poll,
+                                last_prefill_info,
+                                decoded_tokens_total,
+                                &mut pending_reload,
+                            );
+                            if pending.len() > before {
+                                last_arrival = Instant::now();
+                            }
+                            while let Ok(m2) = msg_rx.try_recv() {
+                                let b2 = pending.len();
+                                handle_admin(
+                                    m2,
+                                    &mut engine,
+                                    &mut pending,
+                                    &active,
+                                    &mut use_drafter,
+                                    &mut prefix_cache_enabled,
+                                    &mut last_map_poll,
+                                    last_prefill_info,
+                                    decoded_tokens_total,
+                                    &mut pending_reload,
+                                );
+                                if pending.len() > b2 {
+                                    last_arrival = Instant::now();
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if pending.len() >= 2 {
+                    eprintln!(
+                        "[{tag}-server] short-prefill-coalesce n={} wait_ms={:.1}",
+                        pending.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if disconnected {
+                    break;
+                }
+            }
         }
 
         // 1.5. Atomic hot overlay reload between batches once all lanes drain.
@@ -4114,6 +4298,12 @@ pub fn run_hybrid_serve<E, F>(
                     );
                     acts.push((lane, act, off, cached_tokens));
                 }
+                let t_short_batch = Instant::now();
+                let batch_rows: usize = acts
+                    .iter()
+                    .map(|(_, act, off, _)| act.job.prompt_ids.len() - *off)
+                    .sum();
+                let batch_lanes_n = acts.len();
                 let batch_res = {
                     let items: Vec<(usize, &[u32])> = acts
                         .iter()
@@ -4123,6 +4313,10 @@ pub fn run_hybrid_serve<E, F>(
                 };
                 match batch_res {
                     Ok(logits_list) => {
+                        eprintln!(
+                            "[{tag}-server] short-prefill-batch lanes={batch_lanes_n} rows={batch_rows} ({:.1} ms)",
+                            t_short_batch.elapsed().as_secs_f64() * 1000.0
+                        );
                         for ((lane, mut act, off, cached_tokens), lg) in
                             acts.into_iter().zip(logits_list.into_iter())
                         {
@@ -5847,5 +6041,36 @@ mod tests {
 
         // Respects max_lanes cap.
         assert_eq!(select_short_prefill_batch(&c8, 4, 2048), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn short_prefill_coalesce_eligibility_and_exit() {
+        // Single short prompt -> wait.
+        assert!(short_prefill_coalesce_should_wait(&[(130, false, false)], 8, 2048));
+        // Partial short burst (4 of 8) -> keep waiting.
+        let c4: Vec<(usize, bool, bool)> = vec![(130, false, false); 4];
+        assert!(short_prefill_coalesce_should_wait(&c4, 8, 2048));
+        // Full 8-lane burst -> exit immediately.
+        let c8: Vec<(usize, bool, bool)> = vec![(130, false, false); 8];
+        assert!(!short_prefill_coalesce_should_wait(&c8, 8, 2048));
+        // Respects smaller n_lanes (e.g. 4).
+        assert!(!short_prefill_coalesce_should_wait(&c4, 4, 2048));
+        // Stops if a long prompt, image prompt, or prompt-logprobs request is present.
+        assert!(!short_prefill_coalesce_should_wait(
+            &[(130, false, false), (513, false, false)],
+            8,
+            2048
+        ));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, true, false)], 8, 2048));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, true)], 8, 2048));
+        // Stops when total rows reach or exceed max_total_rows, or when disabled.
+        assert!(!short_prefill_coalesce_should_wait(
+            &[(300, false, false), (250, false, false)],
+            8,
+            512
+        ));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, false)], 8, 0));
+        assert!(!short_prefill_coalesce_should_wait(&[(130, false, false)], 1, 2048));
+        assert!(!short_prefill_coalesce_should_wait(&[], 8, 2048));
     }
 }

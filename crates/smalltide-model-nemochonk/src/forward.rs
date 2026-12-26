@@ -4463,33 +4463,42 @@ pub(crate) fn nemochonk_commit_or_rollback_verify_batch<B: ComputeBackend>(
     backend.vec_copy_batch(&copies, stream)?;
 
     if !rejected.is_empty() {
-        let mut rb_layers = Vec::with_capacity(cfg.num_gdp_blocks);
-        for &(lane_idx, keep_rows) in &rejected {
-            rb_layers.clear();
+        let mut shared_weights = Vec::with_capacity(cfg.num_gdp_blocks);
+        let mut gdp_indices = Vec::with_capacity(cfg.num_gdp_blocks);
+        for bw in &weights.blocks {
+            if let NemoChonkMixerWeights::Gdp(ref gdp) = bw.mixer {
+                gdp_indices.push(bw.spec.mixer_type_idx);
+                shared_weights.push((gdp.a_log, gdp.dt_bias));
+            }
+        }
+        let n_gdp = gdp_indices.len();
+        let mut lane_bufs: Vec<(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)> =
+            Vec::with_capacity(rejected.len() * n_gdp);
+        for &(lane_idx, _keep_rows) in &rejected {
             let state = &lanes[lane_idx];
             let v = &batch_verify[lane_idx];
-            for bw in &weights.blocks {
-                if let NemoChonkMixerWeights::Gdp(ref gdp) = bw.mixer {
-                    let gi = bw.spec.mixer_type_idx;
-                    rb_layers.push((
-                        state.gdp[gi].recur,
-                        v.gdp_verify_qkv[gi],
-                        v.gdp_verify_a[gi],
-                        v.gdp_verify_b[gi],
-                        gdp.a_log,
-                        gdp.dt_bias,
-                    ));
-                }
+            for &gi in &gdp_indices {
+                lane_bufs.push((
+                    state.gdp[gi].recur,
+                    v.gdp_verify_qkv[gi],
+                    v.gdp_verify_a[gi],
+                    v.gdp_verify_b[gi],
+                ));
             }
-            backend.nemochonk_gdp_recurrent_rollback_batch(
-                &rb_layers,
-                cfg.gdp_heads,
-                cfg.gdp_householder,
-                decay_lb,
-                keep_rows,
-                stream,
-            )?;
         }
+        let mut multi_lanes: Vec<(&[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], usize)> =
+            Vec::with_capacity(rejected.len());
+        for (i, &(_lane_idx, keep_rows)) in rejected.iter().enumerate() {
+            multi_lanes.push((&lane_bufs[i * n_gdp..(i + 1) * n_gdp], keep_rows));
+        }
+        backend.nemochonk_gdp_recurrent_rollback_multi(
+            &shared_weights,
+            &multi_lanes,
+            cfg.gdp_heads,
+            cfg.gdp_householder,
+            decay_lb,
+            stream,
+        )?;
     }
 
     for &(lane_idx, pos0, _verify_rows, keep_rows) in items {

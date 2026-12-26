@@ -158,6 +158,11 @@ pub enum NemoChonkLinearWeight {
         k_cols: usize,
         /// Optional Wave 12.4 lossless 12-bit decode-only sidecar (`rows = 1..=16`).
         pico12: Option<Bf16Pico12Buf>,
+        /// Optional lossless 0-ULP F32 decode-only copy (`rows = 1..=16`) for tiny control
+        /// projections (`w_decay`, `w_beta`, `indexer.wk`): uses single-launch PDL-safe
+        /// `gemv_multi_f32_few_kw` on decode/concurrency while keeping native BF16 `gemm_bf16_staged`
+        /// on prefill (`rows > 16`)!
+        f32_decode: Option<DeviceBuf>,
     },
     F32 {
         w: DeviceBuf,
@@ -198,8 +203,10 @@ impl NemoChonkLinearWeight {
             Self::Fp8 { n_rows, k_cols, .. } | Self::Fp8Nm { n_rows, k_cols, .. } => {
                 n_rows * k_cols + n_rows * 4
             }
-            Self::Bf16 { n_rows, k_cols, pico12, .. } => {
-                n_rows * k_cols * 2 + pico12.map_or(0, |p| p.vram_bytes())
+            Self::Bf16 { n_rows, k_cols, pico12, f32_decode, .. } => {
+                n_rows * k_cols * 2
+                    + pico12.map_or(0, |p| p.vram_bytes())
+                    + f32_decode.map_or(0, |b| b.size_bytes)
             }
             Self::F32 { n_rows, k_cols, .. } => n_rows * k_cols * 4,
         }
@@ -264,6 +271,7 @@ impl NemoChonkLinearWeight {
                     n_rows: n,
                     k_cols,
                     pico12: None,
+                    f32_decode: None,
                 }
             }
             Self::F32 { w, n_rows, k_cols } => {
@@ -298,7 +306,16 @@ impl NemoChonkLinearWeight {
             Self::Fp8Nm { w, scales, n_rows, k_cols } => {
                 backend.gemm_fp8_nt_rows(y, x, w, scales, rows, n_rows, k_cols, stream)
             }
-            Self::Bf16 { w, n_rows, k_cols, pico12 } => {
+            Self::Bf16 { w, n_rows, k_cols, pico12, f32_decode } => {
+                if (1..=16).contains(&rows) {
+                    if let Some(wf32) = f32_decode {
+                        return if rows == 1 {
+                            backend.gemv_f32(y, x, wf32, n_rows, k_cols, stream)
+                        } else {
+                            backend.gemm_f32_rows(y, x, wf32, rows, n_rows, k_cols, stream)
+                        };
+                    }
+                }
                 if (1..=16).contains(&rows) && n_rows % 16 == 0 && k_cols % 32 == 0 {
                     if let Some(p) = pico12 {
                         let seg = p.seg(x, y, n_rows, k_cols);
@@ -424,10 +441,13 @@ impl NemoChonkLinearWeight {
                 let _ = backend.free_device(w);
                 let _ = backend.free_device(scales);
             }
-            Self::Bf16 { w, pico12, .. } => {
+            Self::Bf16 { w, pico12, f32_decode, .. } => {
                 let _ = backend.free_device(w);
                 if let Some(p) = pico12 {
                     p.free(backend);
+                }
+                if let Some(wf32) = f32_decode {
+                    let _ = backend.free_device(wf32);
                 }
             }
             Self::F32 { w, .. } => {
@@ -451,6 +471,24 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
         let mut p12 = Vec::new();
         let mut segs = Vec::new();
         for &(w, x, y) in items {
+            if let NemoChonkLinearWeight::Bf16 {
+                n_rows,
+                k_cols,
+                f32_decode: Some(wf32),
+                ..
+            } = *w
+            {
+                segs.push(GemvSegment {
+                    w: wf32,
+                    row_scales: None,
+                    x,
+                    y,
+                    n_rows,
+                    k_cols,
+                    is_bf16: false,
+                });
+                continue;
+            }
             if let NemoChonkLinearWeight::Bf16 {
                 n_rows,
                 k_cols,
@@ -512,6 +550,25 @@ pub fn matmul_multi_rows<B: ComputeBackend>(
 
     for &(w, x, y) in items {
         if rows <= 16 {
+            if let NemoChonkLinearWeight::Bf16 {
+                n_rows,
+                k_cols,
+                f32_decode: Some(wf32),
+                ..
+            } = *w
+            {
+                rest_segs.push(GemvSegment {
+                    w: wf32,
+                    row_scales: None,
+                    x,
+                    y,
+                    n_rows,
+                    k_cols,
+                    is_bf16: false,
+                });
+                rest_items.push((w, x, y));
+                continue;
+            }
             if let NemoChonkLinearWeight::Bf16 {
                 n_rows,
                 k_cols,
@@ -707,7 +764,10 @@ pub struct NemoChonkDenseWeights<B: ComputeBackend> {
 }
 
 /// Default per-row candidate buffer cap for Wave 10L-2 Q4 block-64 certified `lm_head` screening.
-pub const NC_LM_HEAD_Q4_CERT_MAX_CAND: usize = 8192;
+/// Wave 20F-1: Raised from `8192` -> `65536` (`4.0 MiB` total for 16 rows) to eliminate both FP8
+/// (`max 27,634` observed) and BF16 (`max 46,984` observed) sparse overflow storms; any extreme row
+/// exceeding `65536` falls through to single-pass batched `*_rescore_overflow_batch`.
+pub const NC_LM_HEAD_Q4_CERT_MAX_CAND: usize = 65536;
 /// Maximum batch/verify rows supported by Wave 10L-2 Q4 block-64 certified `lm_head` screening.
 pub const NC_LM_HEAD_Q4_CERT_MAX_ROWS: usize = 16;
 
@@ -1220,7 +1280,30 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
                     self.raw_scratch.resize(byte_len, 0);
                 }
                 st.read_tensor_into(name, &mut self.raw_scratch[..byte_len])?;
-                return self.upload_raw_scratch_dense(exp_n, exp_k, DensePrecision::Bf16);
+                let mut w_out = self.upload_raw_scratch_dense(exp_n, exp_k, DensePrecision::Bf16)?;
+                // For tiny control projections (`w_decay`, `w_beta`, `indexer.wk`: <= 524K elems,
+                // ~24 MiB total across the model), attach a lossless 0-ULP F32 decode-only copy so
+                // decode/concurrency (`rows <= 16`) uses single-launch PDL-safe `gemv_multi_f32_few_kw`
+                // while prefill (`rows > 16`) keeps native BF16 `gemm_bf16_staged`!
+                let n_elem = exp_n * exp_k;
+                let want_dual = n_elem <= 524_288
+                    && std::env::var("SMALLTIDE_NC_CONTROL_F32_DECODE")
+                        .map_or(true, |v| v.trim() != "0");
+                if want_dual {
+                    let mut f32_buf = vec![0.0f32; n_elem];
+                    for (i, ch) in self.raw_scratch[..byte_len].chunks_exact(2).enumerate() {
+                        let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                        f32_buf[i] = f32::from_bits((bits as u32) << 16);
+                    }
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(f32_buf.as_ptr() as *const u8, n_elem * 4)
+                    };
+                    let wf32 = self.upload_bytes(bytes)?;
+                    if let NemoChonkLinearWeight::Bf16 { f32_decode, .. } = &mut w_out {
+                        *f32_decode = Some(wf32);
+                    }
+                }
+                return Ok(w_out);
             }
         }
         self.load_linear_f32(st, name, exp_n, exp_k)
@@ -1384,6 +1467,7 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
                     n_rows: exp_n,
                     k_cols: exp_k,
                     pico12: None,
+                    f32_decode: None,
                 })
             }
             DensePrecision::Fp8 => {
@@ -1424,6 +1508,7 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
         attn_pfx: &str,
         has_indexer: bool,
         prec: DensePrecision,
+        keep_control_bf16: bool,
     ) -> Result<NemoChonkDsaWeights> {
         let h = cfg.hidden_size;
         let q_dim = cfg.n_q_heads * cfg.head_dim;
@@ -1445,7 +1530,7 @@ impl<'a, B: ComputeBackend> WeightUploader<'a, B> {
                 &format!("{ipfx}.wk.weight"),
                 cfg.dsa_head_dim,
                 h,
-                false,
+                keep_control_bf16,
             )?;
             let k_ln_w =
                 self.load_1d_f32(st, &format!("{ipfx}.k_norm.weight"), cfg.dsa_head_dim)?;
@@ -1532,6 +1617,12 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
             })
             .unwrap_or(false);
         let keep_gate_bf16 = precision == DensePrecision::Bf16 || is_bw_bound_unified;
+        // Wave 20B (B3): On GB10 / DGX Spark (`sm_121`, 241 GB/s UMA), keeping small control
+        // projections (`w_decay`, `w_beta`, `indexer.wk`) in native BF16 matches checkpoint
+        // precision (0-ULP, zero NVFP4), eliminates `gemm_f32_tf32_smalln` (`~39 ms -> ~5 ms`),
+        // skips writing unused `next_a_f32` in `wide_write_read_*` on all 32 GDP blocks (`~-13 ms`),
+        // and cuts decode control-weight bytes in half (PDL-safe `splitk_reduce_f32`).
+        let keep_control_bf16 = precision == DensePrecision::Bf16 || is_bw_bound_unified;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
 
         // 2. Load all 40 fused decoder blocks (`72` sublayers).
@@ -1567,14 +1658,14 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         &format!("{apfx}.w_decay.weight"),
                         cfg.gdp_heads,
                         h,
-                        false,
+                        keep_control_bf16,
                     )?;
                     let w_beta = up.load_linear_control(
                         &mut st,
                         &format!("{apfx}.w_beta.weight"),
                         cfg.gdp_heads * cfg.gdp_householder,
                         h,
-                        false,
+                        keep_control_bf16,
                     )?;
 
                     // Concatenate `[q_conv1d; k_conv1d; v_conv1d]` into ONE `[16896, 4]` f32 buffer!
@@ -1618,6 +1709,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         &format!("{m_pfx}.attention"),
                         has_idx,
                         precision,
+                        keep_control_bf16,
                     )?;
                     NemoChonkMixerWeights::Dsa(dsa)
                 }
@@ -1761,6 +1853,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                 &format!("{mpfx}.attention"),
                 true,
                 precision,
+                keep_control_bf16,
             )?;
             let shortcut_pre_norm_w =
                 up.load_1d_f32(&mut st, &format!("{mpfx}.shortcut_moe_pre_norm.weight"), h)?;
@@ -2044,7 +2137,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                         up.backend.sync_stream(up.stream)?;
                         off += take;
                     }
-                    Ok(NemoChonkLinearWeight::Bf16 { w: w_dev, n_rows, k_cols, pico12: None })
+                    Ok(NemoChonkLinearWeight::Bf16 { w: w_dev, n_rows, k_cols, pico12: None, f32_decode: None })
                 }
             }
         };
@@ -2429,6 +2522,7 @@ impl<B: ComputeBackend> NemoChonkDenseWeights<B> {
                     n_rows,
                     k_cols,
                     pico12: None,
+                    ..
                 } => (w, n_rows, k_cols),
                 _ => return,
             };

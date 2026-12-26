@@ -63,6 +63,23 @@ __device__ __forceinline__ uint32_t st_ld_noalloc_u32(const uint32_t* p) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t st_ld_efl2_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint32_t v;
+    asm("ld.global.nc.L1::evict_first.L2::128B.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(v) : "l"(p), "l"(policy));
+    return v;
+#elif __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
 __device__ __forceinline__ uint2 st_ld_noalloc_u2(const uint2* p) {
 #if __CUDA_ARCH__ >= 800
     uint2 v;
@@ -130,6 +147,15 @@ __device__ __forceinline__ void st_st_cs_f4(float4* p, float4 v) {
 #if __CUDA_ARCH__ >= 700
     asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
                  :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ void st_st_cs_u2(uint2* p, uint2 v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
 #else
     *p = v;
 #endif

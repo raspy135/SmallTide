@@ -3276,6 +3276,37 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::SmallTideError::Unsupported("nemochonk_gdp_recurrent_rollback_batch".into()))
     }
 
+    /// Fused multi-lane GDP recurrent rollback across up to 8 rejected lanes and 32 layers in a
+    /// single kernel launch. `shared_weights` holds `(a_log, dt_bias)` per layer; each entry of
+    /// `lanes` holds `(per_layer_state_qkv_a_b, keep_rows)`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemochonk_gdp_recurrent_rollback_multi(
+        &self,
+        shared_weights: &[(DeviceBuf, DeviceBuf)],
+        lanes: &[(&[(DeviceBuf, DeviceBuf, DeviceBuf, DeviceBuf)], usize)],
+        num_heads: usize,
+        num_householder: usize,
+        decay_lower_bound: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        let mut combined = Vec::with_capacity(shared_weights.len());
+        for &(per_layer, rows) in lanes {
+            combined.clear();
+            for (&(st, qkv, ar, br), &(al, db)) in per_layer.iter().zip(shared_weights.iter()) {
+                combined.push((st, qkv, ar, br, al, db));
+            }
+            self.nemochonk_gdp_recurrent_rollback_batch(
+                &combined,
+                num_heads,
+                num_householder,
+                decay_lower_bound,
+                rows,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nemochonk_gdp_rmsnorm_gated(
         &self,

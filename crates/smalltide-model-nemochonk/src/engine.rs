@@ -267,9 +267,9 @@ pub fn batch_mtp_env_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// Optional draft-depth overrides for `C=2` (`SMALLTIDE_BATCH_MTP_C2_DEPTH`, default `3`),
-/// `C=4` (`SMALLTIDE_BATCH_MTP_C4_DEPTH`, default `1` in Strict BF16 / `2` in FP8), and
-/// `C=8` (`SMALLTIDE_BATCH_MTP_C8_DEPTH`, default `1`) A/B tuning.
+/// Optional draft-depth overrides for `C=2` (`SMALLTIDE_BATCH_MTP_C2_DEPTH`, default `1` in FP8 /
+/// `2` in Strict BF16), `C=4` (`SMALLTIDE_BATCH_MTP_C4_DEPTH`, default `1` in Strict BF16 / `2` in FP8),
+/// and `C=8` (`SMALLTIDE_BATCH_MTP_C8_DEPTH`, default `1`) A/B tuning.
 #[inline]
 pub fn select_batch_mtp_depth_with_c2(
     batch_len: usize,
@@ -305,22 +305,23 @@ pub fn select_batch_mtp_depth_with(
     select_batch_mtp_depth_with_c2(batch_len, mtp_depth, 2, c4_cap, c8_cap)
 }
 
-/// Selects uniform draft depth for a batched MTP step (`C=2`: `min(mtp_depth, 3)`,
+/// Selects uniform draft depth for a batched MTP step (`C=2`: `min(mtp_depth, 2 if is_bf16 else 1)`,
 /// `C=3`: `min(mtp_depth, 2)`, `C=4`: `min(mtp_depth, 1 if is_bf16 else 2)`,
 /// `C=5..8`: `min(mtp_depth, 1)`, else `0`), honoring `SMALLTIDE_BATCH_MTP_C2_DEPTH`,
 /// `SMALLTIDE_BATCH_MTP_C4_DEPTH`, and `SMALLTIDE_BATCH_MTP_C8_DEPTH` overrides while
-/// keeping `batch_len * (depth + 1) <= 16` (`C=2, d=3 -> 2 * 4 = 8 <= 8`).
+/// keeping `batch_len * (depth + 1) <= 16`.
 #[inline]
 pub fn select_batch_mtp_depth(batch_len: usize, mtp_depth: usize, is_bf16: bool) -> usize {
-    static C2_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static C2_CAP_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static C4_CAP_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static C8_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let c2_cap = *C2_CAP.get_or_init(|| {
-        std::env::var("SMALLTIDE_BATCH_MTP_C2_DEPTH")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
-    });
+    let c2_cap = C2_CAP_OVERRIDE
+        .get_or_init(|| {
+            std::env::var("SMALLTIDE_BATCH_MTP_C2_DEPTH")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(if is_bf16 { 2 } else { 1 });
     let c4_cap = C4_CAP_OVERRIDE
         .get_or_init(|| {
             std::env::var("SMALLTIDE_BATCH_MTP_C4_DEPTH")
@@ -4139,12 +4140,12 @@ mod tests {
         assert_eq!(select_batch_mtp_depth(9, 3, false), 0);
         assert_eq!(select_batch_mtp_depth(4, 0, false), 0);
 
-        // FP8: C=2 -> min(mtp_depth, 2) (GB10 microbench proved d=2 beats d=3 by +11.5–13.3%)
-        assert_eq!(select_batch_mtp_depth(2, 5, false), 2);
-        assert_eq!(select_batch_mtp_depth(2, 3, false), 2);
-        assert_eq!(select_batch_mtp_depth(2, 2, false), 2);
+        // FP8: C=2 -> min(mtp_depth, 1) (Wave 20 GB10 bench: d=1 97.82 vs d=2 93.79 tok/s = +4.3%)
+        assert_eq!(select_batch_mtp_depth(2, 5, false), 1);
+        assert_eq!(select_batch_mtp_depth(2, 3, false), 1);
+        assert_eq!(select_batch_mtp_depth(2, 2, false), 1);
         assert_eq!(select_batch_mtp_depth(2, 1, false), 1);
-        assert_eq!(2 * (select_batch_mtp_depth(2, 3, false) + 1), 6);
+        assert_eq!(2 * (select_batch_mtp_depth(2, 3, false) + 1), 4);
 
         // FP8: C=3..4 -> min(mtp_depth, 2)
         for c in 3..=4 {
@@ -4180,6 +4181,7 @@ mod tests {
     #[test]
     fn batch_mtp_depth_bf16_defaults_c4_to_1() {
         assert_eq!(select_batch_mtp_depth(2, 3, true), 2);
+        assert_eq!(select_batch_mtp_depth(2, 3, false), 1);
         assert_eq!(select_batch_mtp_depth(3, 3, true), 2);
         assert_eq!(select_batch_mtp_depth(4, 3, true), 1);
         assert_eq!(select_batch_mtp_depth(4, 5, true), 1);
